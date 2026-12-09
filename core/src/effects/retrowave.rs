@@ -1,4 +1,4 @@
-//! RETROWAVE — classic synthwave outrun scene, v2.
+//! RETROWAVE — classic synthwave outrun scene, v4.
 //! Horizon sits mid-screen; a dense neon grid runs to the vanishing point while
 //! distant mountains render as pure wireframe polygon meshes (edges glowing on
 //! near-black facets), sitting right on the grid plane. Banded retro sun,
@@ -66,6 +66,21 @@ fn grid_line(v: f32, w: f32) -> f32 {
     return clamp(1.0 - dd / (fwidth(v) * w + 1e-4), 0.0, 1.0);
 }
 
+// True distance from point p to segment a-b in scene space: wire edges built
+// on this are guaranteed perfectly straight (no band-space warping).
+fn sd_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// Wire edge mask from a pixel-space distance: ~1px crisp AA core + soft fringe.
+fn wire_edge(d_px: f32) -> f32 {
+    let core = smoothstep(1.4, 0.5, d_px);
+    return core + exp(-d_px * 0.55) * 0.22;
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // Normalized space: y in [-1,1] (up), x aspect-corrected. Ratio-agnostic.
@@ -120,75 +135,80 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             col = mix(col, mix(grad_col * pulse, vec3<f32>(0.40, 0.06, 0.22), is_gap), in_disc);
         }
 
+        // Sky darkness (param slot 4 / p1.x): 0 = black sky, 1 = brightest (default).
+        col *= clamp(u.p1.x, 0.0, 1.0);
+
         // ---- Wireframe mesh mountains: two parallax ridgelines sitting on the grid plane.
-        // Each layer is a triangulated strip: columns with hashed peak heights joined by
-        // straight segments; alternating diagonals split every column into two facets;
-        // only facet edges glow (polygon wire), fills stay near-black.
+        // Each layer is a triangulated strip whose vertices live at integer column
+        // boundaries; the silhouette is PURELY piecewise-linear (shared vertex hashes,
+        // no smooth noise) and every wire edge is an explicit scene-space segment —
+        // straight lines, peaks connect exactly, crisp AA core + soft fringe.
+        let px_scene = 2.0 / u.resolution.y;                 // one pixel in scene units
         for (var layer = 0; layer < 2; layer++) {
             let fl = f32(layer);   // 0 = far, 1 = near
 
             let cols = mix(4.6, 3.1, fl) * max(dens, 0.5);       // columns across the view
             let drift = t * spd * mix(0.10, 0.18, fl) + fl * 61.0;
-            let cx = q.x * cols + drift;
+            let seed_y = fl * 7.31 + 2.0;
 
+            let cx = q.x * cols + drift;
             let ci = floor(cx);
             let cf = fract(cx);
 
-            // Peak height per column (biased: mostly low, occasional tall peaks).
-            let seed_y = fl * 7.31 + 2.0;
+            // Vertex heights (biased: mostly low, occasional tall peaks). Adjacent
+            // columns share the same hash at their common boundary -> connected peaks.
             let h0 = pow(hash12(vec2<f32>(ci, seed_y)), 1.7);
             let h1 = pow(hash12(vec2<f32>(ci + 1.0, seed_y)), 1.7);
 
-            // Macro shape: gentle large-scale sway; kept subtle so the ridge stays
-            // piecewise-linear (pure low-poly angles like the mesh aesthetic wants).
-            let macro_n = vnoise(vec2<f32>(cx * mix(0.34, 0.5, fl) + fl * 13.0, seed_y));
+            // Silhouette: strictly linear between the two vertex heights (no noise).
+            let amp = mtn_h * mix(0.62, 0.42, fl) * 0.88;
+            let T = hor + mix(h0, h1, cf) * amp;
 
-            let amp = mtn_h * mix(0.62, 0.42, fl);   // far range taller behind
-            let T = hor + (mix(h0, h1, cf) * 0.88 + macro_n * 0.12) * amp;
+            if (q.y < T + px_scene * 8.0) {   // small margin so the AA fringe isn't clipped
+                // Vertex positions in scene space (shared by both neighboring columns).
+                let xa = (ci - drift) / cols;                  // screen x of vertex ci
+                let xb = xa + 1.0 / cols;                      // screen x of vertex ci+1
+                let Vk = vec2<f32>(xa, hor + h0 * amp);        // left peak/base point
+                let Vk1 = vec2<f32>(xb, hor + h1 * amp);       // right point
 
-            if (q.y < T) {
-                // Inside this layer's silhouette: local band coords v in [0,1].
-                let span = max(T - hor, 1e-4);
-                let v = clamp((q.y - hor) / span, 0.0, 1.0);
+                // Local band coords for facet shading only (not edge geometry).
+                let v = clamp((q.y - hor) / max(T - hor, 1e-4), 0.0, 1.0);
 
-                // Triangulated strip: diagonal direction alternates per column.
+                // Alternating facet diagonal between shared vertices:
+                //   alt==0: base(xa) -> Vk1;  alt==1: Vk -> base(xb).
                 let alt = step(0.5, fract(ci * 0.5));
-                let diag_v = mix(cf, 1.0 - cf, alt);          // v where the cell diagonal passes
-                let upper = step(diag_v, v);                  // facet side (triangle id bit)
+                let dA = vec2<f32>(xa, mix(hor, Vk.y, alt));
+                let dB = vec2<f32>(xb, mix(Vk1.y, hor, alt));
 
-                // Per-facet tint: two very close dark shades -> subtle low-poly shading.
-                let fid = ci * 2.0 + upper + fl * 971.0;
-                let shade = hash12(vec2<f32>(fid, seed_y));
+                // Triangle side bit via cross product (facet tint id).
+                let rel = q - dA;
+                let dir = dB - dA;
+                let side = step(0.0, dir.x * rel.y - dir.y * rel.x);
+
+                let tri = ci * 2.0 + side + fl * 971.0;
+                let shade = hash12(vec2<f32>(tri, seed_y));
                 var body = mix(vec3<f32>(0.016, 0.008, 0.045), vec3<f32>(0.055, 0.02, 0.09), shade);
-                // Slight aerial-perspective lift toward the ridgeline for the far layer:
+                // Aerial-perspective lift toward the ridgeline (stronger for far layer).
                 body += mix(vec3<f32>(0.10, 0.04, 0.16), vec3<f32>(0.0, 0.0, 0.0), fl) * v * v;
 
-                // --- edges (all AA'd in normalized-band space via derivatives) ---
+                // Wire edges: true segment distances in PIXELS -> constant-width + straight.
+                let pxs = u.resolution.y * 0.5;    // scene units -> pixels (y spans 2.0)
                 let edge_col = mix(MESH_FAR * 0.75, MESH_NEAR, fl);
-                let lw_v = fwidth(v) * 1.3 + 1e-4;
 
-                // Vertical facet seams at column boundaries.
-                let d_vert = min(cf, 1.0 - cf);
-                let e_vert = clamp(1.0 - d_vert / (fwidth(cx) * 0.9 + 1e-4), 0.0, 1.0);
+                let e_ridge = wire_edge(sd_seg(q, Vk, Vk1) * pxs) * 1.3;          // silhouette top
+                let e_diag = wire_edge(sd_seg(q, dA, dB) * pxs) * 0.9;            // facet diagonal
+                let e_vert = wire_edge(sd_seg(q, vec2<f32>(xa, hor), Vk) * pxs);  // left seam
 
-                // Alternating diagonals per cell.
-                let d_diag = abs(v - diag_v);
-                let e_diag = clamp(1.0 - d_diag / lw_v, 0.0, 1.0);
+                let glow = max(max(e_ridge, e_diag), e_vert * 0.85);
 
-                // Ridgeline rim (bright top edge) + base seam where mesh meets the grid.
-                let depth_T = T - q.y;
-                let rim = exp(-depth_T * mix(90.0, 130.0, fl));
-                let base_line = exp(-(q.y - hor) * 260.0);   // only ~px wide above horizon
-
-                let glow = max(max(e_vert * 0.85, e_diag), rim * 1.2);
-                col = body + edge_col * glow * mix(0.7, 1.0, fl)
-                    + vec3<f32>(0.9, 0.75, 1.0) * base_line * 0.8;
+                // Anti-aliased fill against the sky: smooth over ~3px at the ridge line.
+                let fill_aa = smoothstep(0.0, px_scene * 2.5, T - q.y);
+                col = mix(col, body + edge_col * glow * mix(0.7, 1.0, fl), fill_aa);
 
                 // Near layer occludes: painted far-to-near.
                 if (layer == 1) { break; }
             }
         }
-
         // Atmospheric haze hugging the horizon behind everything.
         col += vec3<f32>(0.75, 0.25, 0.55) * exp(-abs(q.y - hor) * 30.0) * 0.28;
 
@@ -235,5 +255,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         super::EffectParam { name: "Scroll speed",     min: -1.0, max: 3.0, def: 1.0 },
         super::EffectParam { name: "Horizon height",   min: -0.25, max: 0.25, def: -0.08 },
         super::EffectParam { name: "Mountain height",  min: 0.2,  max: 2.0, def: 1.0 },
+        super::EffectParam { name: "Sky darkness",     min: 0.0,  max: 1.0, def: 1.0 },
     ],
 };

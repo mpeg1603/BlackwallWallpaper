@@ -1,7 +1,20 @@
 # BlackwallWallpaper — pending notes
 
-- [ ] **Ask user about themeswitcher integration** (user asked to be consulted AFTER TUI + retrowave rework are done; they will explain what to do). Likely something like: react to hyprlandGTK/waybar theme changes, or sync wallpaper palette with system accent colors. User has a `ThemeSwitcher` project in ~/Data/Documents/Projects.
-- [ ] Milestone 6: X11 sink (fallback) — not started.
+## Locked roadmap (agreed 2026-12-09)
+- [x] **Phase 1 fixes**: FPS options `[144,120,100,60,50,30,vsync]`; retrowave v4 — mountains are pure piecewise-linear wireframe (segment-SDF edges in scene space → straight + connected peaks), AA on ridge tops via smoothstep fill + crisp 1px wire cores; new **Sky darkness** param (slot p1.x / index 4; 0=black, 1=current brightest).
+- [ ] Phase 2: config.toml + state.toml persistence, per-output worker refactor, unix-socket daemon (`blackwall daemon` explicit start + exec-once), CLI `img/effect/query`.
+- [ ] Phase 3: image wallpapers (jpeg/png/webp/gif/apng **+ animated webp in v1** — vet pure-Rust decoder first), cover/fit/stretch, instant swap for now (crossfade later).
+- [ ] Phase 4: TUI remake as ratatui client of the daemon socket.
+- [ ] Phase 5: kitty graphics-protocol wallpaper previews in TUI ($TERM detection; swatch fallback).
+- [ ] Phase 6: GitHub repo (git init done; push at this phase), PKGBUILD + CI/release workflows like ThemeSwitcher, README w/ captures, `pacman -U` install.
+- [ ] Phase 7: ThemeSwitcher integration — rewrite their `adapters/wallpaper.py` against blackwall CLI/socket (replaces awww calls), schema `mode = static|live`, `effect = "..."` per theme; update preset/README/PKGBUILD wording. Reference photos dir: user's Telegram Desktop photos_1..7 2026-12-09 = **Cyberpunk 2077 Blackwall**, NOT Control.
+- [ ] Phase 8: effects — rework existing `blackwall` → Cyberpunk-faithful v2 + picks: hyperspace warp, digital rain, CRT static TV, plasma blobs, night ocean shimmer, rain on glass, galaxy vortex (no bonfire).
+- [ ] Phase 9: optimization pass all effects (`blackwall bench` subcommand; profile @1080p/4K; RESULTS in NOTES), tag v0.1.0.
+- Subagents (lighter local qwen4) may draft README/PKGBUILD/ThemeSwitcher-python/single-effect shaders; core arch + all visual QA stay with main agent.
+
+## Known issues / gotchas
+- Offscreen export panics for widths not multiple of **64px** (`Bytes per row is not a multiple of 256` in wgpu copy) — fix by rounding copy width internally when convenient (Phase 9 candidate).
+- awww-daemon still paused+cleared from earlier debugging; user can `awww unpause && awww restore`.
 
 ## Done (milestone 5 — TUI + live controls)
 - `blackwall tui [effect]`: effect list, per-effect param sliders (←→), monitor cycle (`m`, via xdg-output enumeration + surface recreate), fps cap cycle (`f`: 60/50/30/vsync), live preview behind terminal, `q` quits.
