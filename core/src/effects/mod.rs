@@ -44,12 +44,14 @@ mod hyperspace;
 mod ocean;
 mod plasma;
 mod rainglass;
+mod darknet;
 
 /// All built-in effects.
 pub fn all() -> &'static [Effect] {
     &[
         aurora::EFFECT,
         blackwall::EFFECT,
+        darknet::EFFECT,
         retrowave::EFFECT,
         test_pattern::EFFECT,
         crtstatic::EFFECT,

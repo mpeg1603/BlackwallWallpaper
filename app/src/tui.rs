@@ -271,9 +271,21 @@ pub fn run(_initial_effect: &str) -> Result<(), String> {
             match key.code {
                 KeyCode::Esc => { state.sel = BrowseSel::Effect(0); state.path_input.clear(); }
                 KeyCode::Enter => {
-                    let p = std::mem::take(&mut state.path_input);
-                    if !p.trim().is_empty() {
-                        apply(&mut state, &format!("{{\"kind\":\"image\",\"path\":{}}}", serde_json::Value::String(p)));
+                    let p = std::mem::take(&mut state.path_input).trim().to_string();
+                    if !p.is_empty() {
+                        // Expand ~ and validate before bothering the daemon.
+                        let expanded = blackwall_core::config::expand_tilde(&p);
+                        if expanded.is_file() {
+                            apply(
+                                &mut state,
+                                &format!(
+                                    "{{\"kind\":\"image\",\"path\":{}}}",
+                                    serde_json::Value::String(expanded.display().to_string())
+                                ),
+                            );
+                        } else {
+                            state.status = format!("not a file: {p}");
+                        }
                     } else {
                         state.sel = BrowseSel::Effect(0);
                     }

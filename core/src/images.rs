@@ -22,25 +22,45 @@ pub struct ImageFrames {
     pub durations_ms: Vec<u32>,
 }
 
-/// Decode any supported wallpaper image from disk.
+/// Decode any supported wallpaper image from disk. The format is detected from the
+/// file *content* (magic bytes), not its name — extensionless or misnamed files
+/// still work; `~`-prefixed paths are expanded so daemon/subprocess callers behave.
 pub fn decode(path: &Path) -> Result<ImageFrames, EngineError> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    let path = std::path::PathBuf::from(crate::config::expand_tilde(&path.to_string_lossy()));
 
-    match ext.as_str() {
-        "gif" => decode_gif(path),
-        "webp" => decode_webp(path),
-        "png" | "jpg" | "jpeg" => decode_still(path, &ext),
-        other => Err(EngineError(format!(
-            "unsupported image type '{other}' (supported: png jpg jpeg gif webp)"
+    use std::io::Read;
+    let mut magic = [0u8; 12];
+    let n = File::open(&path)
+        .map_err(|e| EngineError(format!("cannot open '{}': {e}", path.display())))?
+        .read(&mut magic)
+        .unwrap_or(0);
+
+    #[derive(PartialEq)]
+    enum Fmt { Png, Jpeg, Gif, Webp }
+    let fmt = if n >= 4 && magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some(Fmt::Png) // \x89PNG
+    } else if n >= 3 && magic.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(Fmt::Jpeg)
+    } else if n >= 4 && magic.starts_with(b"GIF8") {
+        Some(Fmt::Gif) // GIF87a / GIF89a
+    } else if n >= 12 && magic.starts_with(b"RIFF") && magic[8..12] == *b"WEBP" {
+        Some(Fmt::Webp)
+    } else {
+        None
+    };
+
+    match fmt {
+        Some(Fmt::Gif) => decode_gif(&path),
+        Some(Fmt::Webp) => decode_webp(&path),
+        Some(Fmt::Png) | Some(Fmt::Jpeg) => decode_still(&path),
+        None => Err(EngineError(format!(
+            "unsupported image '{}': not a png/jpeg/gif/webp file",
+            path.display()
         ))),
     }
 }
 
-fn decode_still(path: &Path, _ext: &str) -> Result<ImageFrames, EngineError> {
+fn decode_still(path: &Path) -> Result<ImageFrames, EngineError> {
     let img = image::open(path).map_err(|e| EngineError(format!("image decode failed: {e}")))?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());

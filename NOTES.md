@@ -176,3 +176,14 @@ Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
 
 ## Release v0.1.0
 - tagged + pushed; GitHub release workflow builds the Arch package and attaches it for `pacman -U` installs
+
+## v0.2.0 — post-release fixes (user-reported)
+- blackwall effect rebuilt AGAIN to match the actual CP2077 Black Wall refs: full-frame wall of hair-thin
+  red data filaments, corroded hollows + glitch rects, blue-violet decay patches, sweeping surge waves,
+  grainy breach blooms with strand shear, rare white-hot flare scans w/ reflection, floor data-dust;
+  params: Intensity / Line density / Fluctuation / Glitch
+- original pre-rework blackwall effect RESTORED as `darknet` (byte-identical shader) — nothing removed
+- images: format now sniffed from magic bytes, not the extension (extensionless/misnamed files work);
+  ~ expansion in decode(); TUI path input validated before sending to daemon
+- release hygiene: v0.1.0 asset was correct but a stale local Phase-6 package got installed instead
+  (bare-filename `pacman -U` from repo root) — deleted; stray /usr/sbin/blackwall shadow documented

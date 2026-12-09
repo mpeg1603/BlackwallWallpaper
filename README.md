@@ -33,11 +33,11 @@ presentation as a background layer (wallpapers stay *under* everything).
 Arch Linux — download the release package, verify it, then install **the local file**:
 
 ```bash
-curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.1.0/blackwall-0.1.0-1-x86_64.pkg.tar.zst
-curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.1.0/SHA256SUMS
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.2.0/blackwall-0.2.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.2.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS        # expect: blackwall-...pkg.tar.zst: OK
 
-sudo pacman -U ./blackwall-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./blackwall-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 > **Why not `pacman -U <url>` directly?** With a URL, pacman also tries to fetch the
