@@ -439,8 +439,18 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
         }
     }
 
+    // A path that exists on disk renders through the image-blit pipeline;
+    // anything else is treated as an effect id.
+    let target = {
+        let p = PathBuf::from(&effect_id);
+        if p.exists() && p.is_file() {
+            blackwall_core::sinks::offscreen::ExportTarget::Image(p)
+        } else {
+            blackwall_core::sinks::offscreen::ExportTarget::Effect(&effect_id)
+        }
+    };
     let job = blackwall_core::sinks::offscreen::ExportJob {
-        effect_id: &effect_id,
+        target,
         width,
         height,
         times: &times,

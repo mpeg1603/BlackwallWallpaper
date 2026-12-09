@@ -435,8 +435,9 @@ struct Uniforms {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    // Clip coords [-1,1]; y flipped so image top is at screen top.
-    var uv = vec2<f32>(frag.x / u.resolution.x, 1.0 - frag.y / u.resolution.y);
+    // wgpu framebuffer + uploaded texel row 0 are both top-left origin, so the
+    // mapping is direct (the old `1.0 -` flip rendered every image upside down).
+    var uv = vec2<f32>(frag.x / u.resolution.x, frag.y / u.resolution.y);
 
     let src_a = max(u.p0.y, 1e-4);
     let dst_a = max(u.aspect, 1e-4);

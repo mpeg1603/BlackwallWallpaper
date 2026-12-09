@@ -10,9 +10,15 @@ use crate::engine::{
     EngineError, GpuContext, Uniforms,
 };
 
+/// What to render: a registered effect or an image wallpaper file.
+pub enum ExportTarget<'a> {
+    Effect(&'a str),
+    Image(PathBuf),
+}
+
 /// One export job: render `effect_id` at a list of timestamps into PNG files.
 pub struct ExportJob<'a> {
-    pub effect_id: &'a str,
+    pub target: ExportTarget<'a>,
     pub width: u32,
     pub height: u32,
     /// Timestamps (seconds) to render; file names get `{i}` and `{t}` placeholders.
@@ -27,19 +33,51 @@ pub struct ExportJob<'a> {
 
 /// Run an export job end-to-end. Returns the list of written PNG paths.
 pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
-    let effect = effects::get(job.effect_id)
-        .ok_or_else(|| EngineError(format!("unknown effect '{}'", job.effect_id)))?;
-
     if job.width == 0 || job.height == 0 || job.width > 16384 || job.height > 16384 {
         return Err(EngineError("invalid export dimensions".into()));
     }
 
     let ctx = GpuContext::new()?;
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-    let (pipeline, layout) = crate::engine::build_pipeline(&ctx, effect.id, effect.wgsl, format)?;
 
+    // Effect and image modes have different pipelines + bind layouts; the image
+    // path mirrors sinks/wayland.rs `load_image_content` so QA matches production.
+    // The UBO is shared by both: binding 0 in either layout.
     let ubo = SharedUniformBuffer::new(&ctx);
-    let bind_group = ubo.create_bind_group(&ctx, "export-bg", &layout);
+
+    let pipeline: wgpu::RenderPipeline;
+    let bind_group: wgpu::BindGroup;
+    let effect_ref: Option<&effects::Effect>;
+    let img_ref: Option<crate::images::GpuImage>;
+
+    match &job.target {
+        ExportTarget::Effect(id) => {
+            let effect = effects::get(id).ok_or_else(|| EngineError(format!("unknown effect '{id}'")))?;
+            let (p, layout) = crate::engine::build_pipeline(&ctx, effect.id, effect.wgsl, format)?;
+            pipeline = p;
+            bind_group = ubo.create_bind_group(&ctx, "export-bg", &layout);
+            effect_ref = Some(effect);
+            img_ref = None;
+        }
+        ExportTarget::Image(path) => {
+            let frames = crate::images::decode(path)?;
+            let img = crate::images::GpuImage::upload(&ctx, &frames)?;
+            let (p, layout) =
+                crate::engine::build_image_pipeline(&ctx, "image-blit", crate::images::BLIT_WGSL, format)?;
+            pipeline = p;
+            bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("export-img-bg"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubo.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&img.view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&img.sampler) },
+                ],
+            });
+            effect_ref = None;
+            img_ref = Some(img);
+        }
+    }
 
     std::fs::create_dir_all(&job.out_dir)?;
 
@@ -51,10 +89,21 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
         u.time = *t;
         u.resolution = [job.width as f32, job.height as f32];
         u.aspect = aspect;
-        effects::seed_params(effect, &mut u);
-        // Caller-provided overrides replace the seeded defaults slot-by-slot.
-        for (k, v) in job.params.iter().enumerate().take(8) {
-            u.params[k] = *v;
+        if let Some(effect) = effect_ref {
+            effects::seed_params(effect, &mut u);
+            // Caller-provided overrides replace the seeded defaults slot-by-slot.
+            for (k, v) in job.params.iter().enumerate().take(8) {
+                u.params[k] = *v;
+            }
+        }
+        if let Some(img) = &img_ref {
+            // Same param slots as the live wayland render loop:
+            // p0.y = src aspect, p0.z = scaling (cover for now), p1.x = layer.
+            u.params[0] = 0.0;
+            u.params[1] = img.src_aspect;
+            u.params[2] = crate::images::Scaling::Cover.as_slot();
+            u.params[3] = 0.0;
+            u.params[4] = img.frame_at(*t as f64) as f32;
         }
         ubo.write(&ctx, &u);
 
@@ -84,7 +133,7 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
 pub fn quick_preview(effect_id: &str, out_dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, EngineError> {
     let times = [0.0f32, 1.5, 4.0, 9.7];
     run(&ExportJob {
-        effect_id,
+        target: ExportTarget::Effect(effect_id),
         width: 1280,
         height: 720,
         times: &times,
