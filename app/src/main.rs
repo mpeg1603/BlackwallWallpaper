@@ -1,8 +1,12 @@
-//! blackwall — live wallpaper utility.
-//!   blackwall list                     — list available effects
-//!   blackwall run <effect> [opts]      — live wallpaper (Wayland layer-shell)
-//!   blackwall tui                      — interactive picker with live preview
-//!   blackwall export <effect> [opts]   — render PNG frames offscreen (dev tool)
+//! blackwall — live wallpaper utility (Wayland layer-shell, wgpu effects).
+//!   blackwall list                      — list available effects
+//!   blackwall daemon [--no-pause]       — run the wallpaper daemon (exec-once)
+//!   blackwall effect <id> [opts]        — set effect on one/all outputs via daemon
+//!   blackwall img <path> [opts]         — set image wallpaper via daemon
+//!   blackwall query [--json]            — show outputs + current assignments
+//!   blackwall run <effect> [opts]       — standalone live wallpaper (no daemon)
+//!   blackwall tui                       — interactive picker with live preview
+//!   blackwall export <effect> [opts]    — render PNG frames offscreen (dev tool)
 
 mod tui;
 
@@ -13,16 +17,20 @@ fn usage() -> ! {
         "blackwall — live wallpaper utility\n\n\
          USAGE:\n    \
          blackwall list\n    \
+         blackwall daemon [--no-pause]\n    \
+         blackwall effect <id> [--output NAME] [--params v0,...,v7] [--fps N]\n    \
+         blackwall img <path> [--output NAME]\n    \
+         blackwall query [--json]\n    \
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
          blackwall export <effect> [--width N] [--height N] [--times a,b,c] \
              [--out DIR] [--pattern FMT] [--params v0,...,v7]\n\n\
+         NOTE: effect/img/query talk to the daemon — start it first:\n    \
+         blackwall daemon &   (Hyprland: exec-once = blackwall daemon)\n\n\
          EXAMPLES:\n    \
-         blackwall list\n    \
-         blackwall tui\n    \
-         blackwall run retrowave --output HDMI-A-1 --fps 30\n    \
-         blackwall export test --width 1920 --height 1080 --times 0,2.5,7 \
-             --out /tmp/bw-preview"
+         blackwall daemon\n    \
+         blackwall effect retrowave --output DP-3\n    \
+         blackwall query"
     );
     std::process::exit(2);
 }
@@ -40,6 +48,17 @@ fn main() {
                 Err(e) => { eprintln!("failed: {e}"); std::process::exit(1); }
             }
         }
+        "daemon" => cmd_daemon(&mut args),
+        "effect" => cmd_set(&mut args, "effect"),
+        "img" => cmd_set(&mut args, "image"),
+        "query" => cmd_query(&mut args),
+        "stop" => {
+            match blackwall_core::daemon::request(&serde_json::json!({"cmd": "stop"})) {
+                Ok(r) if r.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => println!("stopped"),
+                Ok(r) => { eprintln!("{}", r.get("error").and_then(serde_json::Value::as_str).unwrap_or("failed")); std::process::exit(1); }
+                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+            }
+        }
         "run" => cmd_run(&mut args),
         "tui" => cmd_tui(&mut args),
         "export" => cmd_export(&mut args),
@@ -47,6 +66,132 @@ fn main() {
             eprintln!("unknown command '{other}'");
             usage();
         }
+    }
+}
+
+/// `blackwall daemon` — wallpaper daemon: one worker per output + control socket.
+fn cmd_daemon(args: &mut dyn Iterator<Item = String>) {
+    let mut no_pause = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-pause" => no_pause = true,
+            other => { eprintln!("unknown option '{other}'"); usage(); }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = blackwall_core::daemon::run(blackwall_core::daemon::DaemonOptions { no_pause }) {
+            eprintln!("daemon failed: {e}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = no_pause;
+        eprintln!("daemon requires Linux/Wayland");
+        std::process::exit(1);
+    }
+}
+
+/// `blackwall effect <id>` / `blackwall img <path>` — set a wallpaper via the daemon.
+fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
+    let Some(value) = args.next() else { usage() };
+
+    let mut output = None;
+    let mut params: Option<Vec<f32>> = None;
+    let mut fps: Option<u32> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--output" => output = Some(args.next().unwrap_or_else(|| usage())),
+            "--params" => {
+                if let Some(spec) = args.next() {
+                    params = Some(
+                        spec.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect(),
+                    );
+                } else {
+                    usage();
+                }
+            }
+            "--fps" => fps = args.next().and_then(|v| v.parse().ok()),
+            other => { eprintln!("unknown option '{other}'"); usage(); }
+        }
+    }
+
+    let assignment = match kind {
+        "effect" => {
+            serde_json::json!({ "kind": "effect", "id": value, "params": params })
+        }
+        _ => {
+            if params.is_some() || fps.is_some() {
+                eprintln!("--params/--fps apply to effects only");
+                std::process::exit(2);
+            }
+            let p = blackwall_core::config::expand_tilde(&value);
+            if !p.is_file() {
+                eprintln!("file not found: {}", p.display());
+                std::process::exit(1);
+            }
+            serde_json::json!({ "kind": "image", "path": p.display().to_string() })
+        }
+    };
+
+    let mut req = serde_json::json!({ "cmd": "set", "target": output.as_deref().unwrap_or("all"), "assignment": assignment });
+    if let Some(f) = fps {
+        req["fps"] = serde_json::json!(f);
+    }
+
+    match blackwall_core::daemon::request(&req) {
+        Ok(r) if r.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
+            let applied = r.get("applied").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+            let names: Vec<String> = applied.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            println!("applied to {}", names.join(", "));
+        }
+        Ok(r) => {
+            eprintln!("{}", r.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown daemon error"));
+            std::process::exit(1);
+        }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+    }
+}
+
+/// `blackwall query [--json]` — outputs and current assignments from the daemon.
+fn cmd_query(args: &mut dyn Iterator<Item = String>) {
+    let mut as_json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other => { eprintln!("unknown option '{other}'"); usage(); }
+        }
+    }
+
+    match blackwall_core::daemon::request(&serde_json::json!({"cmd": "query"})) {
+        Ok(r) if r.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
+            if as_json {
+                println!("{r}");
+                return;
+            }
+            let workers = r.get("workers").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+            for wname in &workers {
+                let name = wname.as_str().unwrap_or("?");
+                let a = r.pointer(&format!("/assignments/{name}"));
+                let desc = match a.and_then(|v| v.get("kind").and_then(serde_json::Value::as_str)) {
+                    Some("effect") => {
+                        let id = a.and_then(|v| v.get("id")).and_then(serde_json::Value::as_str).unwrap_or("?");
+                        format!("effect:{id}")
+                    }
+                    Some("image") => {
+                        let p = a.and_then(|v| v.get("path")).and_then(serde_json::Value::as_str).unwrap_or("?");
+                        format!("image:{p}")
+                    }
+                    _ => "(none)".into(),
+                };
+                println!("{name}\t{desc}");
+            }
+        }
+        Ok(r) => { eprintln!("{}", r.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown daemon error")); std::process::exit(1); }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     }
 }
 
@@ -114,7 +259,7 @@ fn cmd_run(args: &mut dyn Iterator<Item = String>) {
     #[cfg(target_os = "linux")]
     let result = blackwall_core::sinks::wayland::run(
         &ctx,
-        &blackwall_core::sinks::wayland::RunConfig { effect_id: effect_id.clone(), output, fps },
+        &blackwall_core::sinks::wayland::RunConfig { effect_id: effect_id.clone(), output, fps, params: vec![] },
         &mut uniforms,
         detector,
         ctrl_rx,

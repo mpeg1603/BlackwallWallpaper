@@ -12,3 +12,4 @@ path = "src/main.rs"
 blackwall-core = { path = "../core" }
 crossterm = "0.29.0"
 ratatui = "0.30.2"
+serde_json = "1.0.157"

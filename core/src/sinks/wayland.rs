@@ -48,6 +48,8 @@ pub struct RunConfig {
     pub output: Option<String>,
     /// Software FPS cap on top of vsync pacing; 0 = uncapped (vsync only).
     pub fps: u32,
+    /// Initial param overrides applied after the effect's defaults are seeded.
+    pub params: Vec<f32>,
 }
 
 /// One discovered display output.
@@ -233,7 +235,7 @@ pub fn list_outputs() -> Result<Vec<(String, u32, u32)>, EngineError> {
 }
 
 /// Wrapper giving wgpu raw C handles to our wl_surface / wl_display.
-struct WlWindow {
+pub(crate) struct WlWindow {
     surface_ptr: std::ptr::NonNull<std::ffi::c_void>,
     display_ptr: std::ptr::NonNull<std::ffi::c_void>,
     /// Keep proxies alive while wgpu may still read the pointers.
@@ -444,7 +446,7 @@ impl WaylandSink {
 
     /// Raw C pointers for creating a wgpu surface (requires wayland-client's
     /// `system` feature; we pass it explicitly to keep intent obvious).
-    pub fn window_handle(&self) -> Result<WlWindow, EngineError> {
+    pub(crate) fn window_handle(&self) -> Result<WlWindow, EngineError> {
         let ws = self
             .wl_surface
             .as_ref()
@@ -611,8 +613,11 @@ pub fn run(
     };
 
     let ubo = renderer::SharedUniformBuffer::new(ctx);
-    // Seed this effect's default tunable parameters.
+    // Seed this effect's default tunable parameters, then apply any overrides.
     effects::seed_params(effect, uniforms);
+    for (k, v) in cfg.params.iter().enumerate().take(8) {
+        uniforms.params[k] = *v;
+    }
     let mut rs = build_run_state(ctx, &ubo, format, effect)?;
 
     let (mut w, mut h) = sink.size();

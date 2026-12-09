@@ -132,6 +132,7 @@ dependencies = [
  "blackwall-core",
  "crossterm",
  "ratatui",
+ "serde_json",
 ]
 
 [[package]]

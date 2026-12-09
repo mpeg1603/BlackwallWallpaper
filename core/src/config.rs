@@ -1,0 +1,236 @@
+//! Persistent configuration and daemon state for blackwall.
+//!
+//! Two TOML files live under the XDG config dir (`~/.config/blackwall/`):
+//! - `config.toml` — user-managed defaults (wallpapers folder, fps policy, ...)
+//! - `state.toml`  — machine-written snapshot of what each output shows, so the
+//!   daemon can restore the desktop exactly as it was after a restart.
+
+use std::path::PathBuf;
+
+/// A wallpaper assignment: either a procedural effect (with optional param
+/// overrides) or an image file path (Phase 3 wires this into rendering).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Assignment {
+    Effect { id: String, params: Option<Vec<f32>> },
+    Image { path: PathBuf },
+}
+
+impl Default for Assignment {
+    fn default() -> Self {
+        Assignment::Effect { id: "aurora".into(), params: None }
+    }
+}
+
+/// User-managed defaults. Missing file or broken fields fall back to defaults.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Folder the TUI/browser offers for image wallpapers.
+    pub wallpapers_dir: PathBuf,
+    /// Default software FPS cap (0 = compositor vsync only).
+    pub fps: u32,
+    /// Effect shown on outputs with no persisted state yet.
+    pub default_effect: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut p = dirs_config();
+        p.push("Wallpapers");
+        Config { wallpapers_dir: p, fps: 0, default_effect: "aurora".into() }
+    }
+}
+
+/// Per-output persisted state (what the daemon last showed there).
+#[derive(Debug, Clone, Default)]
+pub struct StateMap(std::collections::BTreeMap<String, Assignment>);
+
+impl std::ops::Deref for StateMap {
+    type Target = std::collections::BTreeMap<String, Assignment>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StateMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// XDG config dir: `$XDG_CONFIG_HOME` or `~/.config`.
+pub fn dirs_config() -> PathBuf {
+    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+        if !x.is_empty() {
+            return PathBuf::from(x);
+        }
+    }
+    home().join(".config")
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// `~/.config/blackwall/` (created on save).
+pub fn blackwall_dir() -> PathBuf {
+    dirs_config().join("blackwall")
+}
+
+pub fn config_path() -> PathBuf {
+    blackwall_dir().join("config.toml")
+}
+
+pub fn state_path() -> PathBuf {
+    blackwall_dir().join("state.toml")
+}
+
+/// Unix socket the daemon listens on (CLI/TUI connect to it).
+pub fn socket_path() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    runtime.join(format!("blackwall-{}.sock", unsafe { libc::getuid() }))
+}
+
+// ---------- (de)serialization helpers: tiny hand-rolled TOML subset ----------
+// Avoids a toml crate dependency for two small files; both sides are ours.
+
+fn parse_assign(s: &str) -> Option<Assignment> {
+    // effect:<id>[|p1,p2,...]  |  image:<path>
+    if let Some(rest) = s.strip_prefix("effect:") {
+        let (id, params) = match rest.split_once('|') {
+            Some((i, p)) => (i.to_string(), Some(parse_params(p)?)),
+            None => (rest.to_string(), None),
+        };
+        return Some(Assignment::Effect { id, params });
+    }
+    if let Some(rest) = s.strip_prefix("image:") {
+        return Some(Assignment::Image { path: PathBuf::from(rest) });
+    }
+    None
+}
+
+fn parse_params(s: &str) -> Option<Vec<f32>> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    s.split(',').map(|v| v.trim().parse::<f32>().ok()).collect()
+}
+
+fn assignment_to_str(a: &Assignment) -> String {
+    match a {
+        Assignment::Effect { id, params } => match params {
+            Some(p) if !p.is_empty() => {
+                let vals: Vec<String> = p.iter().map(|v| v.to_string()).collect();
+                format!("effect:{id}|{}", vals.join(","))
+            }
+            _ => format!("effect:{id}"),
+        },
+        Assignment::Image { path } => format!("image:{}", path.display()),
+    }
+}
+
+impl Config {
+    /// Load config, falling back to defaults on any problem.
+    pub fn load() -> Self {
+        let mut cfg = Config::default();
+        let Ok(text) = std::fs::read_to_string(config_path()) else { return cfg };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+                match k {
+                    "wallpapers_dir" => cfg.wallpapers_dir = expand_tilde(v),
+                    "fps" => {
+                        if let Ok(f) = v.parse() {
+                            cfg.fps = f;
+                        }
+                    }
+                    "default_effect" if !v.is_empty() => cfg.default_effect = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Write a default config.toml if none exists yet.
+    pub fn ensure_written() -> std::io::Result<()> {
+        let path = config_path();
+        if path.exists() {
+            return Ok(());
+        }
+        let mut text = String::new();
+        text.push_str("# blackwall defaults\n");
+        text.push_str(&format!("wallpapers_dir = \"{}\"\n", Config::default().wallpapers_dir.display()));
+        text.push_str("fps = 0 # software cap; 0 = compositor vsync\n");
+        text.push_str("default_effect = \"aurora\" # shown on outputs without saved state\n");
+        std::fs::create_dir_all(blackwall_dir())?;
+        std::fs::write(path, text)
+    }
+}
+
+pub fn expand_tilde(s: &str) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    PathBuf::from(s)
+}
+
+impl StateMap {
+    /// Load the persisted per-output snapshot (empty when absent/broken).
+    pub fn load() -> Self {
+        let mut map = StateMap::default();
+        let Ok(text) = std::fs::read_to_string(state_path()) else { return map };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if let Some(a) = parse_assign(v.trim()) {
+                    map.insert(k.trim().to_string(), a);
+                }
+            }
+        }
+        map
+    }
+
+    /// Persist the snapshot (atomic-ish: write temp + rename).
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = blackwall_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut text = String::new();
+        text.push_str("# blackwall state — written by the daemon; safe to edit\n");
+        for (out, a) in self.0.iter() {
+            text.push_str(&format!("{out}={}\n", assignment_to_str(a)));
+        }
+        let path = state_path();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &text)?;
+        std::fs::rename(tmp, path)?;
+        // Keep the user-default config around too.
+        Config::ensure_written()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignment_roundtrip() {
+        let a = Assignment::Effect { id: "retrowave".into(), params: Some(vec![1.0, -0.5]) };
+        let s = assignment_to_str(&a);
+        assert_eq!(parse_assign(&s), Some(a));
+
+        let b = Assignment::Image { path: "/x/y.png".into() };
+        assert_eq!(parse_assign(&assignment_to_str(&b)), Some(b));
+
+        assert_eq!(parse_assign("bogus"), None);
+    }
+}
