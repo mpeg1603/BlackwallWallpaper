@@ -1,0 +1,45 @@
+name: CI & Arch Package Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git base-devel cargo rust
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: |
+          export CARGO_HOME="$PWD/.cargo-home"
+          cargo fetch --locked
+          cargo test --release --locked
+
+      - name: Build Arch package with makepkg
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su builder -c "makepkg -f"
+          ls -lh blackwall-*.pkg.tar.zst
+          tar -tf blackwall-*.pkg.tar.zst | grep -q '^usr/bin/blackwall$'
+
+      - name: Upload built Arch package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackwall-arch-pkg
+          path: blackwall-*.pkg.tar.zst
+          retention-days: 14

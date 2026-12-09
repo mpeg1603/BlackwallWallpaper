@@ -1,3 +1,7 @@
 /target
 *.log
-typescript*
+*.pkg.tar.zst
+/pkg/
+/src/
+/cargo-home/
+/SHA256SUMS

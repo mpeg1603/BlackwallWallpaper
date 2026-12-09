@@ -1,0 +1,127 @@
+# blackwall
+
+A Wayland live-wallpaper utility for Hyprland (and any layer-shell compositor):
+GPU-rendered animated effects plus image wallpapers — stills, GIFs and animated
+WebP — with per-monitor control, a daemon that persists your setup across
+restarts, and an interactive TUI with inline terminal previews.
+
+Built in Rust on [`wgpu`](https://wgpu.rs) + raw `layer-shell` via
+[smithay-client-toolkit-free](https://crates.io/crates/wayland-client) bindings:
+one fullscreen triangle, zero allocations in the render loop, vsync-paced
+presentation as a background layer (wallpapers stay *under* everything).
+
+## Features
+
+- **Effects engine** — WGSL fragment shaders running on any Vulkan device
+  (NVIDIA included), tunable per-effect parameters pushed live.
+- **Image wallpapers** — PNG / JPEG / GIF / animated WebP, decoded once into a
+  single GPU texture; animations are timed per-frame with zero CPU redraws.
+  Scaling modes: `cover`, `fit`, `stretch`.
+- **Per-monitor daemon** — one worker thread per output, JSON-lines control
+  socket, automatic state persistence (`state.toml` restores your wallpapers on
+  login). Pauses rendering when an opaque fullscreen window covers the screen
+  (Hyprland IPC), resumes automatically.
+- **TUI with terminal previews** — browse effects and image files, tweak effect
+  parameters with live feedback, pick target monitors; renders actual image
+  previews inline in terminals speaking the kitty graphics protocol, sixel or
+  iTerm2 (graceful text fallback elsewhere).
+- **Export CLI** — render any effect at any time offset to a PNG sequence for
+  wallpapers-for-wallpapers workflows.
+
+## Install
+
+Arch Linux (from the release asset):
+
+```bash
+sudo pacman -U blackwall-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+Or build from source:
+
+```bash
+cargo build --release        # requires rust + a Vulkan driver
+./target/release/blackwall list
+```
+
+## Quick start (Hyprland)
+
+`~/.config/hypr/hyprland.conf`:
+
+```ini
+exec-once = blackwall daemon
+```
+
+Then control it:
+
+```bash
+blackwall effect retrowave --output DP-3   # procedural wallpaper on one monitor
+blackwall img ~/Pictures/wall.gif          # animated image everywhere
+blackwall query                            # what's running where
+blackwall tui                              # interactive panel (previews in kitty)
+blackwall stop                             # shut the daemon down cleanly
+```
+
+Your last setup is saved automatically and restored when the daemon starts.
+
+## CLI
+
+| Command | Purpose |
+| --- | --- |
+| `blackwall list` | List available effects and their parameters |
+| `blackwall outputs` | List compositor outputs |
+| `blackwall daemon [--no-pause]` | Start the wallpaper daemon (run once, e.g. via exec-once) |
+| `blackwall effect <id> [--output NAME] [--params v0,...] [--fps N]` | Apply a procedural effect |
+| `blackwall img <path> [--output NAME]` | Apply an image/GIF/WebP wallpaper |
+| `blackwall query [--json]` | Show current per-output assignments |
+| `blackwall run <effect> ...` | One-off render without the daemon (preview/testing) |
+| `blackwall tui [effect]` | Interactive control panel talking to the daemon |
+| `blackwall export <effect> [--width N] [--height N] [--times a,b,c] [--out DIR]` | Render frames to PNG |
+
+## TUI keys
+
+```
+Tab        focus: browser → details/params → outputs
+↑ ↓ / j k  move within panel          o    cycle target output
+← → / h l  adjust focused param (live) Enter apply selection to target
+e / w      effects / images tab       i    type a raw wallpaper path
+f          fps cap cycle              r    refresh state
+q / Esc    quit
+```
+
+## Configuration
+
+`~/.config/blackwall/config.toml` (user defaults, created on first run):
+
+```toml
+wallpapers_dir = "~/Pictures/wallpapers"  # scanned by the TUI image browser
+fps = 0                                    # 0 = compositor vsync; or a cap like 60
+default_effect = "aurora"                  # used when no state exists yet
+image_scaling = "cover"                    # cover | fit | stretch
+```
+
+`~/.config/blackwall/state.toml` is written by the daemon — don't edit it while
+running.
+
+## Requirements
+
+- A Wayland compositor with `wlr-layer-shell` (Hyprland, sway, river, …)
+- A working Vulkan driver (`vulkan-radeon`, `nvidia-utils`, etc.)
+- For TUI image previews: a terminal with the kitty graphics protocol, sixel
+  or iTerm2 image support (optional — everything else works without one)
+
+## Development
+
+```
+core/   engine (wgpu context, uniform layout), effects library, Wayland sink,
+        daemon + socket protocol, config/state persistence, image decoding
+app/    CLI front-end and the ratatui TUI client
+```
+
+```bash
+cargo build --release
+cargo test          # fixture-gated diagnostics; safe without a GPU
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

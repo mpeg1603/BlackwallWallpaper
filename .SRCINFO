@@ -1,0 +1,15 @@
+pkgbase = blackwall
+	pkgdesc = Wayland live wallpaper utility: GPU effects + image wallpapers with per-monitor daemon control
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/mpeg1603/BlackwallWallpaper
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	depends = vulkan-icd-loader
+	depends = wayland
+	options = !lto
+
+pkgname = blackwall

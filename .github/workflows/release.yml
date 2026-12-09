@@ -1,0 +1,65 @@
+name: Release Arch Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build & release dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git base-devel cargo rust github-cli
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & verify Arch package
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su builder -c "makepkg -f"
+          su builder -c "makepkg --printsrcinfo > .SRCINFO"
+          sha256sum blackwall-*.pkg.tar.zst PKGBUILD .SRCINFO > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG_FILE=$(ls blackwall-*.pkg.tar.zst | head -n1)
+          NOTES="Automated Arch Linux package build for **${TAG}**.\n\nInstall via:\n\`\`\`bash\nsudo pacman -U ${PKG_FILE}\n\`\`\`\n\nOr from a checkout: \`makepkg -si\`"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD .SRCINFO --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD .SRCINFO \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "blackwall ${TAG}" \
+              --notes "$(printf '%b' "${NOTES}")"
+          fi
