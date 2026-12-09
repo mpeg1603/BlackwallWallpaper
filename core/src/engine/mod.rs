@@ -68,12 +68,28 @@ impl GpuContext {
             }
         };
 
+        // Ask for real hardware limits, not the Vulkan guaranteed-minimum profile:
+        // `Limits::default()` caps 2D/3D texture dimensions at 2048 (the spec's
+        // floor), which crashes image wallpapers on any monitor wider than that.
+        // We request high-end limits and clamp what the adapter actually grants.
+        let wanted = wgpu::Limits {
+            max_texture_dimension_2d: 16384,
+            max_texture_dimension_3d: 16384,
+            max_texture_array_layers: 2048,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        let limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_texture_dimension_2d: wanted.max_texture_dimension_2d.min(limits.max_texture_dimension_2d),
+            max_texture_dimension_3d: wanted.max_texture_dimension_3d.min(limits.max_texture_dimension_3d),
+            max_texture_array_layers: wanted.max_texture_array_layers.min(limits.max_texture_array_layers),
+            ..wgpu::Limits::downlevel_defaults()
+        };
+
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("blackwall-device"),
-                // Full limits: wallpapers need 4K+ surface sizes; the downlevel
-                // default caps dimensions at 2048 which breaks modern displays.
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 ..Default::default()
             },
         ))
@@ -279,7 +295,7 @@ pub fn build_image_pipeline(
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D3,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 },
                 count: None,

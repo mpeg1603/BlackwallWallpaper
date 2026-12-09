@@ -258,7 +258,7 @@ impl Scaling {
     }
 }
 
-/// GPU-side uploaded image: one 3D texture (Z = frame), linear sampler.
+/// GPU-side uploaded image: one 2D array texture (layer = frame), linear sampler.
 pub struct GpuImage {
     #[allow(dead_code)]
     pub texture: wgpu::Texture,
@@ -267,7 +267,7 @@ pub struct GpuImage {
     /// Source aspect ratio (width / height).
     pub src_aspect: f32,
     pub frame_count: usize,
-    /// Depth dimension of the 3D texture = number of frames.
+    /// Array layer count = number of frames.
     pub depth: u32,
     /// Cumulative display time per frame prefix-summed, in seconds.
     pub timeline: Vec<f64>,
@@ -275,22 +275,74 @@ pub struct GpuImage {
     pub total_s: f64,
 }
 
+/// Fit `(w, h)` inside the device's texture limits, preserving aspect ratio.
+/// Returns None when no downscale is needed. Uses a simple box-average-free
+/// nearest-stride resize upstream — here we only compute the target size; the
+/// caller resamples with `image::imageops::resize`.
+fn fit_within(limits: &wgpu::Limits, w: u32, h: u32) -> Option<(u32, u32)> {
+    let mw = limits.max_texture_dimension_2d;
+    let mh = limits.max_texture_dimension_2d; // square limit applies to both axes
+    if w <= mw && h <= mh {
+        return None;
+    }
+    let scale = (mw as f64 / w as f64).min(mh as f64 / h as f64);
+    Some((((w as f64 * scale).floor() as u32).max(1), ((h as f64 * scale).floor() as u32).max(1)))
+}
+
 impl GpuImage {
-    /// Upload decoded frames to the GPU as a single 3D texture.
+    /// Upload decoded frames to the GPU as a single 2D array texture. Frames
+    /// larger than the device's texture limits are downscaled (with a warning)
+    /// instead of panicking; frame counts beyond the array-layer limit keep
+    /// only the first fit.
     pub fn upload(ctx: &GpuContext, frames: &ImageFrames) -> Result<Self, EngineError> {
+        let limits = ctx.device.limits();
         let (w, h) = (frames.width.max(1), frames.height.max(1));
-        let n = frames.frame_count.max(1) as u32;
+
+        // Downscale oversized stills/frames to fit the 2D texture limit.
+        if let Some((nw, nh)) = fit_within(&limits, w, h) {
+            eprintln!(
+                "[blackwall] image too large for GPU limits ({}x{} > {}): downscaling to {}x{}",
+                w, h, limits.max_texture_dimension_2d, nw, nh
+            );
+            let src = image::RgbaImage::from_raw(w, h, frames.rgba.clone())
+                .ok_or_else(|| EngineError("frame buffer size mismatch".into()))?;
+            let resized = image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Lanczos3);
+            let out = ImageFrames {
+                width: nw,
+                height: nh,
+                rgba: resized.into_raw(),
+                frame_count: frames.frame_count,
+                durations_ms: frames.durations_ms.clone(),
+            };
+            return GpuImage::upload_inner(ctx, &out);
+        }
+
+        GpuImage::upload_inner(ctx, frames)
+    }
+
+    fn upload_inner(ctx: &GpuContext, frames: &ImageFrames) -> Result<Self, EngineError> {
+        let (w, h) = (frames.width.max(1), frames.height.max(1));
+        // Clamp frame count to what the device can bind as array layers.
+        let max_layers = ctx.device.limits().max_texture_array_layers;
+        let n = (frames.frame_count.max(1) as u32).min(max_layers);
+        if (n as usize) < frames.frame_count {
+            eprintln!(
+                "[blackwall] image has {} frames but GPU limits arrays to {}; using first {}",
+                frames.frame_count, max_layers, n
+            );
+        }
 
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wallpaper-image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: n },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
+            dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None, // infer D3 from dimension
+            // Force a proper 2D-array binding even for single-frame uploads.
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
 
         let layer_bytes = (w as usize) * (h as usize) * 4;
@@ -300,7 +352,7 @@ impl GpuImage {
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 },
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
                 &frames.rgba[start..start + layer_bytes],
@@ -313,7 +365,11 @@ impl GpuImage {
             );
         }
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Explicit 2D-array view (all layers) so the bind layout always matches.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wallpaper-image-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -374,7 +430,7 @@ struct Uniforms {
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var img_tex: texture_3d<f32>;
+@group(0) @binding(1) var img_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var img_smp: sampler;
 
 @fragment
@@ -407,9 +463,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // mode == 2: stretch — use uv as-is.
 
-    // Normalize Z coordinate to [0..depth], land exactly at slice center for each frame index
-    let z_norm = u.p0.x; // this is already normalized from run loop: (frame_idx + 0.5) / depth
-    let c = textureSample(img_tex, img_smp, vec3<f32>(uv, z_norm));
+    // Frame index arrives in p1.x (raw layer index), clamped to the uploaded range.
+    let layer = i32(clamp(u.p1.x, 0.0, f32(textureNumLayers(img_tex)) - 1.0));
+    let c = textureSample(img_tex, img_smp, uv, layer);
     return vec4<f32>(c.rgb * c.a, 1.0); // composite over black (opaque surface)
 }
 "#;

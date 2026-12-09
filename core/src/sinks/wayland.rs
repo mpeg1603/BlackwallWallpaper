@@ -797,12 +797,15 @@ pub fn run(
         uniforms.resolution = [w as f32, h as f32];
         uniforms.aspect = w as f32 / h as f32;
 
-        // Image mode drives its own param slots: frame index, src aspect, scaling.
+        // Image mode drives its own param slots: p0.y = src aspect, p0.z = scaling,
+        // p1.x (= params[4]) = current array layer (frame index).
         if let Content::Image(im) = &content {
             let idx = im.img.frame_at(uniforms.time as f64 - im.load_time as f64);
-            uniforms.params[0] = ((idx as f32) + 0.5) / (im.img.depth as f32).max(1.0); // [0..1] normalized Z, center at slice midpoints
+            uniforms.params[0] = 0.0; // p0.x unused in image mode
             uniforms.params[1] = im.img.src_aspect;
             uniforms.params[2] = im.scaling.as_slot();
+            uniforms.params[3] = 0.0;
+            uniforms.params[4] = idx as f32;
         }
 
         ubo.write(ctx, &uniforms); // upload to GPU — easy to forget!

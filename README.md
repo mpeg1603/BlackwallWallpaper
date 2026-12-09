@@ -14,9 +14,13 @@ presentation as a background layer (wallpapers stay *under* everything).
 
 - **Effects engine** — WGSL fragment shaders running on any Vulkan device
   (NVIDIA included), tunable per-effect parameters pushed live.
-- **Image wallpapers** — PNG / JPEG / GIF / animated WebP, decoded once into a
-  single GPU texture; animations are timed per-frame with zero CPU redraws.
+- **Image wallpapers** — PNG / JPEG / GIF / animated WebP (including huge
+  photos — uploaded as 2D-array textures with automatic downscaling), decoded
+  once into GPU memory; animations are timed per-frame with zero CPU redraws.
   Scaling modes: `cover`, `fit`, `stretch`.
+- **Folder slideshows** — point any output at a directory and it rotates
+  through the images in stable shuffled order (`--interval 30m`), picking up
+  added/removed files live; survives daemon restarts via persisted state.
 - **Per-monitor daemon** — one worker thread per output, JSON-lines control
   socket, automatic state persistence (`state.toml` restores your wallpapers on
   login). Pauses rendering when an opaque fullscreen window covers the screen
@@ -33,7 +37,7 @@ presentation as a background layer (wallpapers stay *under* everything).
 Arch Linux — download the release package, verify it, then install **the local file**:
 
 ```bash
-curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.2.0/blackwall-0.2.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.3.0/blackwall-0.3.0-1-x86_64.pkg.tar.zst
 curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.2.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS        # expect: blackwall-...pkg.tar.zst: OK
 
@@ -66,6 +70,7 @@ Then control it:
 ```bash
 blackwall effect retrowave --output DP-3   # procedural wallpaper on one monitor
 blackwall img ~/Pictures/wall.gif          # animated image everywhere
+blackwall img ~/Pictures/Wallpapers/trip --interval 20m   # folder slideshow
 blackwall query                            # what's running where
 blackwall tui                              # interactive panel (previews in kitty)
 blackwall stop                             # shut the daemon down cleanly
@@ -81,7 +86,7 @@ Your last setup is saved automatically and restored when the daemon starts.
 | `blackwall outputs` | List compositor outputs |
 | `blackwall daemon [--no-pause]` | Start the wallpaper daemon (run once, e.g. via exec-once) |
 | `blackwall effect <id> [--output NAME] [--params v0,...] [--fps N]` | Apply a procedural effect |
-| `blackwall img <path> [--output NAME]` | Apply an image/GIF/WebP wallpaper |
+| `blackwall img <path\|folder> [--output NAME] [--interval 30m]` | Apply an image/GIF/WebP wallpaper, or a folder slideshow |
 | `blackwall query [--json]` | Show current per-output assignments |
 | `blackwall run <effect> ...` | One-off render without the daemon (preview/testing) |
 | `blackwall tui [effect]` | Interactive control panel talking to the daemon |

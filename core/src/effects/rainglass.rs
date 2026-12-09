@@ -1,10 +1,13 @@
-//! RAIN ON GLASS — night bokeh seen through a wet window: static droplet cells that
-//! refract the blurred lights behind them, plus a few slow runner drops with trails.
+//! RAIN ON GLASS v2 — night city bokeh seen through a rain-speckled window.
+//! Static droplets creep and slide DOWN under gravity (the old build drifted up),
+//! runner drops accelerate down leaving beaded trails, every drop lens-refracts
+//! the blurred city lights behind it with a specular pin-prick highlight.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "rainglass",
     name: "Rain on Glass",
-    description: "Droplets refracting night bokeh through a window, with slow runners.",
+    description:
+        "Droplets sliding down rain-speckled glass over night-city bokeh, each refracting the lights.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -12,7 +15,7 @@ struct Uniforms {
     resolution: vec2<f32>,
     aspect: f32,
     _pad1: f32,
-    p0: vec4<f32>, // x=droplet density y=bokeh scale z=runner count w=tint warmth
+    p0: vec4<f32>, // x=drop density y=bokeh glow z=runners w=fall speed
     p1: vec4<f32>,
 }
 
@@ -21,127 +24,177 @@ struct Uniforms {
 fn hash11(p: f32) -> f32 { return fract(sin(p * 127.1) * 43758.5453); }
 fn hash12(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
 
-// Blurred night-city bokeh field (sampled directly + through droplet normals).
-fn bokeh(q: vec2<f32>, scale: f32) -> vec3<f32> {
-    var col = vec3<f32>(0.004, 0.005, 0.012);                   // near-black night blue
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let f2 = f * f * (3.0 - 2.0 * f);
+    let a = hash12(i);
+    let b = hash12(i + vec2<f32>(1.0, 0.0));
+    let c = hash12(i + vec2<f32>(0.0, 1.0));
+    let d = hash12(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, f2.x), mix(c, d, f2.x), f2.y);
+}
 
-    let g = q * scale;
-    let id = floor(g);
-    // sparse warm/cool light blobs on a jittered grid
-    for (var oy: f32 = -1.0; oy <= 1.0; oy += 1.0) {
-        for (var ox: f32 = -1.0; ox <= 1.0; ox += 1.0) {
-            let cell = id + vec2<f32>(ox, oy);
-            let h = hash12(cell * 1.13 + 47.0);
-            if (h > 0.82) {                                       // ~18% of cells carry a light
-                let pos = cell + vec2<f32>(hash12(cell + 1.7), hash12(cell + 3.1));
-                let rad = mix(0.07, 0.26, hash12(cell + 5.9));
-                let d = length(g - pos);
-                // soft disc with a slightly brighter rim (real bokeh signature)
-                let disc = smoothstep(rad, rad * 0.55, d);
-                let rim = smoothstep(rad * 0.25, 0.0, abs(d - rad * 0.8)) * 0.5;
-                // palette: mostly warm sodium, some cool office light, rare red tail light
-                var tint = vec3<f32>(1.0, 0.62, 0.25);
-                if (h > 0.94) { tint = vec3<f32>(0.45, 0.7, 1.0); }
-                if (h > 0.985) { tint = vec3<f32>(1.0, 0.2, 0.15); }
-                // slow brightness breathing so the city feels alive
-                let breathe = 0.75 + 0.25 * sin(u.time * (0.3 + h) + h * 40.0);
-                col += tint * (disc + rim) * mix(0.16, 0.55, hash12(cell + 9.3)) * breathe;
+// ---- night-city bokeh backdrop (screen-space, drifts very slowly) ----
+fn city_bg(q: vec2<f32>, glow: f32) -> vec3<f32> {
+    var col = vec3<f32>(0.008, 0.011, 0.022); // night sky base
+    // Three parallax layers of defocused light blobs on jittered grids.
+    for (var i = 0; i < 3; i++) {
+        let fi = f32(i);
+        let scale = mix(9.0, 22.0, hash11(fi * 7.7));
+        let drift = vec2<f32>(t_drift(fi), t_drift(fi * 2.3) * 0.4);
+        let g = q * scale + drift;
+        let cell = floor(g);
+        let f = fract(g) - 0.5;
+        // up to 2 blobs per cell via two hashed sub-positions
+        for (var k = 0; k < 2; k++) {
+            let fk = f32(k);
+            let h1 = hash12(cell + vec2<f32>(fi * 13.1, fk * 7.7));
+            let h2 = hash12(cell * 1.7 + vec2<f32>(fk * 3.3, fi * 5.1));
+            if (h1 > 0.68) {
+                let pos = (vec2<f32>(h1, h2) - 0.5) * 0.8;
+                let d = length(f - pos);
+                let rad = mix(0.10, 0.26, hash12(cell + fk));
+                // warm/cool city light selection
+                let warmth = hash12(cell * 3.7 + fi);
+                var tint = vec3<f32>(1.00, 0.62, 0.25);                    // sodium amber
+                tint = mix(tint, vec3<f32>(0.35, 0.65, 1.00), step(0.62, warmth));   // cool window blue
+                tint = mix(tint, vec3<f32>(1.00, 0.25, 0.30), step(0.86, warmth));   // tail-light red
+                let twk = 0.75 + 0.25 * sin(u.time * (0.4 + h2) + h1 * 6.28); // slow twinkle
+                // soft gaussian falloff: blobs merge into a glow field instead of hard discs
+                let fall = exp(-(d * d) / (rad * rad) * 2.6);
+                col += mix(tint, vec3<f32>(1.0), 0.22) * fall * twk * glow * mix(0.14, 0.5, h1);
             }
         }
     }
-    // heavy blur illusion: very faint low-freq ambience (kept dark for contrast)
-    col += vec3<f32>(0.012, 0.011, 0.02) * (0.5 + 0.5 * sin(q.x * 1.3 + q.y * 0.9));
+    // faint vertical building shading for depth
+    col *= 0.82 + 0.18 * vnoise(vec2<f32>(q.x * 6.0, 0.5));
     return col;
 }
+
+fn t_drift(seed: f32) -> f32 { return u.time * mix(0.05, 0.14, hash11(seed * 3.1)) ; }
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let res = u.resolution;
-    // pixel coords normalized to ~[0..res.y/aspect] so droplets keep physical size
-    var q = frag.xy / res.y;
+    // Normalized coords: y up in [-1,1], x aspect-scaled. World "down" is -y.
+    let p = (2.0 * frag.xy - res) / res.y;
     let t = u.time;
 
-    let density = clamp(u.p0.x, 4.0, 60.0);
-    let bscale  = max(u.p0.y, 1.0) * 3.0;
-    let runners = floor(clamp(u.p0.z, 0.0, 6.0));
+    let density  = clamp(u.p0.x, 4.0, 60.0);   // droplets across the height
+    let glow     = max(u.p0.y, 0.05);          // bokeh brightness
+    let runners  = clamp(u.p0.z, 0.0, 8.0);    // sliding drops count
+    let fall_k   = clamp(u.p0.w, 0.2, 3.0);    // global fall-speed multiplier
 
-    // -------- background (unrefracted) --------
-    var col = bokeh(q + vec2<f32>(0.0, t * 0.004), bscale);   // very slow drift (glass vibration)
+    // Glass surface uv (slow parallax drift so the scene feels alive).
+    var q = p * 0.5 + 0.5;                     // [0..1] space for bg lookup
+    q += vec2<f32>(sin(t * 0.03) * 0.01, t * 0.004);
 
-    // -------- static droplet layer --------
-    // Droplets: hashed cells; each has radius, position jitter and a fake surface normal
-    // derived from the offset between pixel and droplet center -> refraction & lensing.
-    let cg = q * density;
-    let cid = floor(cg);
-    for (var oy: f32 = 0.0; oy <= 1.0; oy += 1.0) {
-        for (var ox: f32 = 0.0; ox <= 1.0; ox += 1.0) {
-            let cell = cid + vec2<f32>(ox, oy);
-            let h = hash12(cell * 2.7 + 11.0);
-            if (h > 0.42) { continue; }                          // ~30% cells hold a drop
+    // ================= static droplet field =================
+    let grid = density;                        // cells across y
+    var col_bg = city_bg(q, glow);
 
-            let center = cell + vec2<f32>(hash12(cell + 1.3), hash12(cell + 2.9));
-            let rad = mix(0.12, 0.42, pow(hash12(cell + 7.7), 1.5)) * (density / 24.0);
-            let dv = cg - center;                                // vector in cell units
-            let d = length(dv);
-            if (d > rad) { continue; }
+    let cg = p * vec2<f32>(grid / max(u.aspect, 0.5) * 0.5 + grid * 0.5, grid * 0.5);
+    let cell = floor(cg);
+    let local = fract(cg) - 0.5;               // [-0.5,0.5] within the cell
 
-            // surface normal approximation (z of hemisphere) -> refraction offset
-            let n = dv / max(rad, 1e-4);
-            let nz = sqrt(max(0.0, 1.0 - dot(n, n)));
-            let refr = bokeh(q + n * rad * 0.35 / density * bscale * 0.6 + vec2<f32>(0.0, t * 0.004), bscale);
+    let h_on   = hash12(cell + vec2<f32>(3.7, 9.1));
+    let h_size = hash12(cell * 1.3 + 17.0);
+    let h_pos  = hash12(cell * 2.1 + 5.0);
+    let h_ph   = hash12(cell * 0.7 + 31.0);
 
-            // lensed interior: brighter toward the far edge (total internal reflection)
-            let inner = smoothstep(rad, rad * 0.4, d);
-            col = mix(col, refr * 1.25 + vec3<f32>(0.02), inner * 0.85);
+    // Creep: every droplet slowly slides DOWN (negative y), stop-and-go via noise.
+    let creep_phase = fract(t * mix(0.008, 0.05, h_ph) * fall_k + h_pos);
+    let creep = select(0.7, creep_phase, creep_phase < 0.7);       // slide then rest
+    var l = local;
+    l.y += creep * 0.42 * step(0.5, h_on);      // shift sample point up => drop moves down
 
-            // specular highlight: fixed light direction (upper-left of each drop)
-            let spec = pow(max(0.0, dot(normalize(vec3<f32>(n * 0.8, nz)), normalize(vec3<f32>(-0.4, 0.5, 0.75)))), 24.0);
-            col += vec3<f32>(1.0, 0.95, 0.9) * spec * 0.9;
+    let rad = mix(0.17, 0.42, h_size) * step(0.55, h_on);       // sparse wet cells
+    let dn = length(l) / max(rad, 1e-4);
 
-            // dark meniscus at the lower-right rim gives volume
-            let rim_dark = smoothstep(rad * 0.75, rad, d) * smoothstep(0.2, 0.8, n.y + 0.3);
-            col *= 1.0 - rim_dark * 0.35;
+    if (dn < 1.0 && rad > 0.001) {
+        // Lens refraction: sample the backdrop squeezed toward the drop center
+        // and slightly inverted — reads as a real water sphere on glass.
+        let dir = l / max(dn * rad, 1e-4);      // unit-ish radial direction
+        let bend = dir * (1.0 - sqrt(max(1.0 - dn * dn, 0.0))) * 0.30;
+        var rq = q + bend * vec2<f32>(-1.0, 1.0) * mix(0.05, 0.11, h_size);
+        // gentle vertical flip inside the sphere for realism
+        rq.y = q.y * 2.0 - (q.y + bend.y * 0.12);
+        col_bg = city_bg(rq, glow * 1.12);
+
+        // darker meniscus rim + bright specular pin-prick (upper-left light)
+        col_bg *= 1.0 - 0.34 * smoothstep(0.70, 1.0, dn);
+        // specular pin-prick only on the larger droplets (avoids confetti sparkle)
+        if (h_size > 0.35) {
+            col_bg += vec3<f32>(0.85, 0.92, 1.0) * pow(max(1.0 - length(l - vec2<f32>(-rad*0.3, rad*0.3)) / (rad*0.26), 0.0), 2.0) * 0.65;
         }
     }
 
-    // -------- runner drops: a few big drops sliding down with wobble + trails --------
-    for (var i: f32 = 0.0; i < 6.0; i += 1.0) {
-        if (i >= runners) { break; }
-        let rh = hash11(i * 13.7 + 3.1);
-        // each runner has its own x lane, fall speed and wobble phase
-        let rx = fract(rh * 7.31) + 0.5 * (fract(hash12(vec2<f32>(i, t * 0.0))) - 0.5);
-        let speed = mix(0.05, 0.16, hash11(i * 5.1));
-        let ry = 1.3 - fract(t * speed + rh) * 1.6;              // top to bottom in screen space
-        let wobble_x = rx + 0.02 * sin(ry * 30.0 + i);
-        let d = length((q - vec2<f32>(wobble_x, ry)) * vec2<f32>(1.4, 1.0));
-        let rad = mix(0.012, 0.03, rh);
+    // ================= runner drops (big drops sliding down) =================
+    for (var i = 0; i < 8; i++) {
+        if (f32(i) >= runners) { break; }
+        let fi = f32(i);
+        let lane_x = mix(-u.aspect * 0.9, u.aspect * 0.9, hash11(fi * 13.7 + 4.2));
+        let speed = mix(0.16, 0.34, hash11(fi * 5.1)) * fall_k;      // units/sec downward
+        let seed = hash11(fi * 9.3);
+        // Head position: falls from top (+1.2) to bottom (-1.2), looping with rest pauses.
+        let cycle = fract(t * speed + seed);
+        let head_y = 1.25 - cycle * 2.5;
+        let wobble = sin(head_y * 9.0 + t * (1.5 + hash11(fi) * 2.0)) * 0.03 * (1.0 + hash11(fi*2.0));
+        let head = vec2<f32>(lane_x + wobble, head_y);
 
-        if (d < rad) {
-            // bigger lensed drop with strong highlight
-            let n = normalize((q - vec2<f32>(wobble_x, ry)) / rad);
-            let refr = bokeh(q + n * 0.01, bscale);
-            col = mix(col, refr * 1.35 + vec3<f32>(0.03), smoothstep(rad, rad * 0.3, d));
-            col += vec3<f32>(1.0) * pow(max(0.0, -n.y * 0.5 + 0.5), 30.0) * 1.1;
-        } else if (d < rad * 3.0) {
-            // soft damp halo around the runner (isotropic — no banding)
-            col += vec3<f32>(0.02, 0.022, 0.03) * smoothstep(rad * 3.0, rad, d);
+        let r_head = mix(0.045, 0.075, hash11(fi * 3.3));
+        var dvec = p - head;
+        let dh = length(dvec) / r_head;
+        if (dh < 1.0) {
+            // big lensed drop with its own refraction + strong highlight
+            let bend = (dvec / max(dh * r_head, 1e-4)) * (1.0 - sqrt(max(1.0 - dh*dh, 0.0))) * 0.5;
+            col_bg = city_bg(q + bend * vec2<f32>(-1.0, 1.0) * 0.09, glow * 1.2);
+            col_bg *= 1.0 - 0.3 * smoothstep(0.7, 1.0, dh);
+            col_bg += vec3<f32>(0.95, 0.97, 1.0) * pow(max(1.0 - length(dvec - vec2<f32>(-r_head*0.3, r_head*0.3)) / (r_head*0.3), 0.0), 2.0);
+        }
+
+        // Trail ABOVE the head (it came from there): thin refracted streak with
+        // beaded residual droplets — the classic "where the drop slid through".
+        if (p.x > head.x - 0.05 && p.x < head.x + 0.05 && p.y > head.y) {
+            let up = p.y - head.y;                       // distance above head
+            let trail_len = 0.28 + 0.3 * hash11(fi * 7.9);
+            if (up < trail_len) {
+                let fade = 1.0 - up / trail_len;
+                let wob2 = sin(p.y * 14.0 + fi * 6.0) * 0.012;
+                // beads: quantize along the trail, keep hashed ones as mini drops
+                let bead_y = floor(up * 46.0);
+                let bh = hash12(vec2<f32>(bead_y, fi * 17.0));
+                if (bh > 0.72) {
+                    let bead = vec2<f32>(head.x + wob2, head.y + up - (bead_y + 0.5) / 90.0);
+                    let bd = length(p - bead) / 0.024;
+                    if (bd < 1.0) {
+                        col_bg *= 1.25;                                       // bright bead core
+                        col_bg += vec3<f32>(0.5, 0.55, 0.6) * pow(1.0 - bd, 2.0) * fade * 0.8;
+                    }
+                } else {
+                    // wet sheen along the streak
+                    col_bg += vec3<f32>(0.16, 0.18, 0.24) * fade * smoothstep(0.055, 0.0, abs(p.x - head.x - wob2));
+                }
+            }
         }
     }
 
-    // -------- glass grain + vignette --------
-    let warm = clamp(u.p0.w, -1.0, 1.0);
-    col *= mix(vec3<f32>(0.9, 0.95, 1.1), vec3<f32>(1.1, 1.0, 0.9), warm * 0.5 + 0.5);
-    let pp = (2.0 * frag.xy - res) / res.y;
-    col *= clamp(1.0 - 0.4 * dot(pp * 0.42, pp * 0.42), 0.0, 1.0);
-    col += (hash12(frag.xy + fract(t)) - 0.5) / 200.0;
+    // ================= glass finish =================
+    // faint grime so the "clean" areas aren't flat
+    col_bg *= 0.94 + 0.06 * vnoise(p * 3.0);
+    // cool grade + vignette
+    col_bg *= vec3<f32>(0.92, 0.97, 1.06);
+    let vig = smoothstep(2.6, 0.9, length(p * vec2<f32>(0.75, 1.0)));
+    col_bg *= mix(0.55, 1.0, vig);
 
-    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(col_bg, 1.0);
 }
 "#,
     params: &[
-        super::EffectParam { name: "Droplet density", min: 4.0, max: 60.0, def: 22.0 },
-        super::EffectParam { name: "Bokeh scale", min: 1.0, max: 8.0, def: 3.0 },
-        super::EffectParam { name: "Runners", min: 0.0, max: 6.0, def: 3.0 },
-        super::EffectParam { name: "Warmth", min: -1.0, max: 1.0, def: 0.25 },
+        super::EffectParam { name: "Droplet density", min: 8.0, max: 60.0, def: 20.0 },
+        super::EffectParam { name: "Bokeh glow", min: 0.1, max: 3.0, def: 1.1 },
+        super::EffectParam { name: "Runners", min: 0.0, max: 8.0, def: 4.0 },
+        super::EffectParam { name: "Fall speed", min: 0.2, max: 3.0, def: 1.0 },
     ],
 };

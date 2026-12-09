@@ -46,6 +46,18 @@ mod plasma;
 mod rainglass;
 mod darknet;
 
+// Cyberpunk batch — new effects.
+mod mainframe;
+mod nightcity;
+mod datamosh;
+mod lighttrails;
+mod lissajous;
+mod chrome;
+mod synapse;
+mod embers;
+mod holoscan;
+mod searchlight;
+
 /// All built-in effects.
 pub fn all() -> &'static [Effect] {
     &[
@@ -61,6 +73,16 @@ pub fn all() -> &'static [Effect] {
         ocean::EFFECT,
         plasma::EFFECT,
         rainglass::EFFECT,
+        mainframe::EFFECT,
+        nightcity::EFFECT,
+        datamosh::EFFECT,
+        lighttrails::EFFECT,
+        lissajous::EFFECT,
+        chrome::EFFECT,
+        synapse::EFFECT,
+        embers::EFFECT,
+        holoscan::EFFECT,
+        searchlight::EFFECT,
     ]
 }
 

@@ -7,6 +7,8 @@
 //! `state.toml`, so restarts restore the desktop exactly as it was.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::Sender;
@@ -19,6 +21,107 @@ use crate::engine::{EngineError, GpuContext};
 use crate::sinks::wayland::{LiveCmd, RunConfig, StartContent};
 
 type WorkerMap = HashMap<String, Sender<LiveCmd>>;
+
+/// Per-output slideshow generations: every content change bumps the output's
+/// counter; rotation threads compare against their own and exit when stale.
+type SlideGens = Arc<Mutex<HashMap<String, u64>>>;
+
+// ------------------------------ slideshow core -------------------------------
+
+const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Deterministic 64-bit FNV-1a over a string — stable shuffle key across runs.
+fn fnv_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Wallpaper images directly inside `dir`, in a stable pseudo-shuffled order
+/// (sorted by FNV hash of the file name — new files slot in deterministically).
+pub fn scan_images(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if ok {
+                let key = fnv_hash(&p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default());
+                out.push((key, p));
+            }
+        }
+    }
+    out.sort();
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Bump (and return) the slideshow generation for `name`. Called on every
+/// assignment change so any running rotation thread for that output retires.
+fn bump_slide_gen(gens: &SlideGens, clock: &AtomicU64, name: &str) -> u64 {
+    let g = clock.fetch_add(1, Ordering::Relaxed) + 1;
+    gens.lock().unwrap_or_else(|p| p.into_inner()).insert(name.to_string(), g);
+    g
+}
+
+/// Rotation thread: every `interval_secs`, advance through the folder's hash-
+/// shuffled image list and push the next file to this output's worker. Re-scans
+/// each tick so added/removed files are picked up live; exits as soon as a
+/// newer assignment replaces it (generation mismatch) or the sender drops.
+fn spawn_slideshow(
+    tx: Sender<LiveCmd>,
+    gens: SlideGens,
+    name: String,
+    dir: PathBuf,
+    interval_secs: u64,
+    slide_gen: u64,
+    mut idx: usize,
+) {
+    std::thread::spawn(move || {
+        let interval = Duration::from_secs(interval_secs.max(5));
+        loop {
+            // Sleep in short slices so a replaced slideshow dies within ~250ms.
+            let step = Duration::from_millis(250);
+            let mut waited = Duration::ZERO;
+            while waited < interval {
+                std::thread::sleep(step);
+                waited += step;
+                let cur = gens.lock().unwrap_or_else(|p| p.into_inner()).get(&name).copied();
+                if cur != Some(slide_gen) {
+                    return; // superseded by a newer assignment
+                }
+            }
+
+            let files = scan_images(&dir);
+            if files.is_empty() {
+                continue; // folder emptied: hold the current wallpaper
+            }
+            idx = (idx + 1) % files.len();
+            let path = &files[idx];
+            eprintln!("[blackwall] slideshow '{name}' -> {}", path.display());
+            if tx.send(LiveCmd::SetImage(path.display().to_string())).is_err() {
+                return; // worker gone
+            }
+        }
+    });
+}
+
+fn epoch_idx(len: usize) -> usize {
+    let s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (s as usize) % len.max(1)
+}
 
 /// Daemon options (CLI flags).
 #[derive(Default)]
@@ -52,9 +155,16 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     }
 
     // ---- Spawn one worker thread per output. -------------------------------
+    let slide_gens: SlideGens = Arc::new(Mutex::new(HashMap::new()));
+    let slide_clock = Arc::new(AtomicU64::new(0));
+
     let mut workers: WorkerMap = HashMap::new();
     for (name, w, h) in &outputs {
         let assignment = state.get(name).cloned().unwrap_or_default();
+
+        // Folder assignments boot on their first image; the rotation thread is
+        // spawned once this output's worker sender exists.
+        let mut folder_boot: Option<(PathBuf, u64, usize)> = None;
 
         let (content, start_params, desc) = match &assignment {
             Assignment::Effect { id, params } => {
@@ -77,10 +187,39 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
                 vec![],
                 format!("image:{}", path.display()),
             ),
+            Assignment::Folder { dir, interval_secs } => {
+                let files = scan_images(dir);
+                if files.is_empty() {
+                    eprintln!(
+                        "[blackwall] folder '{}' has no images for '{name}' — using '{}'",
+                        dir.display(),
+                        cfg.default_effect
+                    );
+                    (
+                        StartContent::Effect(cfg.default_effect.clone()),
+                        vec![],
+                        format!("effect:{}", cfg.default_effect),
+                    )
+                } else {
+                    let start = epoch_idx(files.len());
+                    folder_boot = Some((dir.clone(), *interval_secs, start));
+                    (
+                        StartContent::Image(files[start].display().to_string()),
+                        vec![],
+                        format!("slideshow:{} ({} images)", dir.display(), files.len()),
+                    )
+                }
+            }
         };
 
         let (tx, rx) = std::sync::mpsc::channel::<LiveCmd>();
-        workers.insert(name.clone(), tx);
+        workers.insert(name.clone(), tx.clone());
+
+        if let Some((dir, interval_secs, start)) = folder_boot {
+            // Start the rotation from a fresh generation, continuing after the boot image.
+            let slide_gen = bump_slide_gen(&slide_gens, &slide_clock, name);
+            spawn_slideshow(tx, slide_gens.clone(), name.clone(), dir, interval_secs, slide_gen, start);
+        }
 
         let ctx2 = Arc::clone(&ctx);
         let name2 = name.clone();
@@ -130,8 +269,10 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
         let Ok(stream) = conn else { continue };
         let workers = Arc::clone(&workers);
         let state = Arc::clone(&state);
+        let slide_gens2 = Arc::clone(&slide_gens);
+        let slide_clock2 = Arc::clone(&slide_clock);
         std::thread::spawn(move || {
-            if let Err(e) = serve_conn(stream, &workers, &state) {
+            if let Err(e) = serve_conn(stream, &workers, &state, &slide_gens2, &slide_clock2) {
                 eprintln!("[blackwall] client error: {e}");
             }
         });
@@ -149,6 +290,8 @@ fn serve_conn(
     mut stream: std::os::unix::net::UnixStream,
     workers: &Arc<WorkerMap>,
     state: &Arc<Mutex<StateMap>>,
+    slide_gens: &SlideGens,
+    slide_clock: &AtomicU64,
 ) -> Result<(), EngineError> {
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
@@ -163,7 +306,7 @@ fn serve_conn(
                 continue;
             }
         };
-        let resp = dispatch(&req, workers, state);
+        let resp = dispatch(&req, workers, state, &slide_gens, &slide_clock);
         let is_stop = req.get("cmd").and_then(Value::as_str) == Some("stop");
         if writeln!(stream, "{resp}").is_err() {
             return Ok(());
@@ -178,7 +321,13 @@ fn serve_conn(
     }
 }
 
-fn dispatch(req: &Value, workers: &Arc<WorkerMap>, state: &Arc<Mutex<StateMap>>) -> Value {
+fn dispatch(
+    req: &Value,
+    workers: &Arc<WorkerMap>,
+    state: &Arc<Mutex<StateMap>>,
+    slide_gens: &SlideGens,
+    slide_clock: &AtomicU64,
+) -> Value {
     match req.get("cmd").and_then(Value::as_str) {
         Some("query") => {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -200,6 +349,20 @@ fn dispatch(req: &Value, workers: &Arc<WorkerMap>, state: &Arc<Mutex<StateMap>>)
                     return json!({"ok": false, "error": format!("unknown effect '{id}'")});
                 }
             }
+            // Folders must exist and hold at least one wallpaper image.
+            let folder_files: Vec<PathBuf> = match &assign {
+                Assignment::Folder { dir, .. } => {
+                    if !dir.is_dir() {
+                        return json!({"ok": false, "error": format!("not a directory: {}", dir.display())});
+                    }
+                    let files = scan_images(dir);
+                    if files.is_empty() {
+                        return json!({"ok": false, "error": format!("no wallpaper images in {}", dir.display())});
+                    }
+                    files
+                }
+                _ => Vec::new(),
+            };
 
             let targets: Vec<String> = match target {
                 "all" => workers.keys().cloned().collect(),
@@ -214,6 +377,9 @@ fn dispatch(req: &Value, workers: &Arc<WorkerMap>, state: &Arc<Mutex<StateMap>>)
 
             let mut applied = Vec::new();
             for name in &targets {
+                // Any content change retires this output's slideshow ticker.
+                bump_slide_gen(slide_gens, slide_clock, name);
+
                 // Push the assignment into the worker via LiveCmd.
                 match &assign {
                     Assignment::Effect { id, params } => {
@@ -228,6 +394,21 @@ fn dispatch(req: &Value, workers: &Arc<WorkerMap>, state: &Arc<Mutex<StateMap>>)
                     Assignment::Image { path } => {
                         if let Some(tx) = workers.get(name) {
                             let _ = tx.send(LiveCmd::SetImage(path.display().to_string()));
+                            applied.push(name.clone());
+                        }
+                    }
+                    Assignment::Folder { dir, interval_secs } => {
+                        if let Some(tx) = workers.get(name) {
+                            // Show a starting image immediately (epoch-seeded for variety).
+                            let start = epoch_idx(folder_files.len());
+                            let _ = tx.send(LiveCmd::SetImage(folder_files[start].display().to_string()));
+                            // Rotation continues from there on its own thread.
+                            let slide_gen = {
+                                let g = slide_clock.fetch_add(1, Ordering::Relaxed) + 1;
+                                slide_gens.lock().unwrap_or_else(|p| p.into_inner()).insert(name.clone(), g);
+                                g
+                            };
+                            spawn_slideshow(tx.clone(), slide_gens.clone(), name.clone(), dir.clone(), *interval_secs, slide_gen, start);
                             applied.push(name.clone());
                         }
                     }
@@ -275,6 +456,11 @@ fn assignment_to_json(a: &Assignment) -> Value {
     match a {
         Assignment::Effect { id, params } => json!({"kind": "effect", "id": id, "params": params}),
         Assignment::Image { path } => json!({"kind": "image", "path": path.display().to_string()}),
+        Assignment::Folder { dir, interval_secs } => json!({
+            "kind": "folder",
+            "dir": dir.display().to_string(),
+            "interval_secs": interval_secs,
+        }),
     }
 }
 
@@ -289,6 +475,11 @@ fn json_to_assignment(v: Option<&Value>) -> Option<Assignment> {
             Some(Assignment::Effect { id, params })
         }
         "image" => Some(Assignment::Image { path: config::expand_tilde(v.get("path")?.as_str()?) }),
+        "folder" => Some(Assignment::Folder {
+            dir: config::expand_tilde(v.get("dir")?.as_str()?),
+            interval_secs: v.get("interval_secs").and_then(Value::as_u64)
+                .unwrap_or(Assignment::DEFAULT_SLIDESHOW_SECS),
+        }),
         _ => None,
     }
 }

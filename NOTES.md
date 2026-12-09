@@ -187,3 +187,20 @@ Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
   ~ expansion in decode(); TUI path input validated before sending to daemon
 - release hygiene: v0.1.0 asset was correct but a stale local Phase-6 package got installed instead
   (bare-filename `pacman -U` from repo root) — deleted; stray /usr/sbin/blackwall shadow documented
+
+## v0.3.0 — cyberpunk batch + folder slideshows + crash-proof images
+- 10 new effects: mainframe, nightcity, datamosh, lighttrails, lissajous, chrome,
+  synapse, embers, holoscan, searchlight (all QA-rendered; bench worst-case 0.37ms @1080p)
+- reworks: plasma v2 (six named tri-color palettes + Tint/Intensity), hyperspace v2
+  (wormhole tube w/ helical swirl + named accents), rainglass v2 (downward creep,
+  runner beads, soft bokeh backdrop), darknet param wiring (glow/scans/stream speed)
+- daemon image crash fixed: request real adapter limits (clamped) instead of
+  Vulkan guaranteed-minimum; >2048px photos upload as 2D-array textures with a
+  Lanczos3 downscale backstop — the 2560x1440 panic is gone
+- TUI param edits debounced (350ms trailing edge) instead of one daemon set per keypress
+- folder slideshows: `blackwall img <dir> --interval 30m` rotates a stable hash-shuffled
+  image list per output; live rescan, generation-based ticker retirement, persisted as
+  `folder:<dir>|<secs>` in state.toml; TUI path input accepts directories too
+- naga gotchas logged the hard way: no ternaries, no `let _`, `atan2` not 2-arg atan,
+  no `mod()`, reserved words (active/gen), and one degenerate point-to-segment projection
+  that silently compiled to nothing — synapse wires use disc-union sampling instead

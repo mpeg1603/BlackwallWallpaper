@@ -13,6 +13,14 @@ use std::path::PathBuf;
 pub enum Assignment {
     Effect { id: String, params: Option<Vec<f32>> },
     Image { path: PathBuf },
+    /// Slideshow: cycle images found in `dir` (stable hash-shuffled order),
+    /// advancing every `interval_secs`. The daemon owns the rotation timer.
+    Folder { dir: PathBuf, interval_secs: u64 },
+}
+
+impl Assignment {
+    /// Default slideshow period when a client doesn't specify one.
+    pub const DEFAULT_SLIDESHOW_SECS: u64 = 1800;
 }
 
 impl Default for Assignment {
@@ -114,6 +122,19 @@ fn parse_assign(s: &str) -> Option<Assignment> {
     if let Some(rest) = s.strip_prefix("image:") {
         return Some(Assignment::Image { path: PathBuf::from(rest) });
     }
+    if let Some(rest) = s.strip_prefix("folder:") {
+        // folder:<path>|<secs> — rsplit so directories containing '|' survive.
+        return match rest.rsplit_once('|') {
+            Some((p, secs)) => Some(Assignment::Folder {
+                dir: PathBuf::from(p),
+                interval_secs: secs.parse().unwrap_or(Assignment::DEFAULT_SLIDESHOW_SECS),
+            }),
+            None => Some(Assignment::Folder {
+                dir: PathBuf::from(rest),
+                interval_secs: Assignment::DEFAULT_SLIDESHOW_SECS,
+            }),
+        };
+    }
     None
 }
 
@@ -134,6 +155,9 @@ fn assignment_to_str(a: &Assignment) -> String {
             _ => format!("effect:{id}"),
         },
         Assignment::Image { path } => format!("image:{}", path.display()),
+        Assignment::Folder { dir, interval_secs } => {
+            format!("folder:{}|{}", dir.display(), interval_secs)
+        }
     }
 }
 
@@ -239,6 +263,14 @@ mod tests {
 
         let b = Assignment::Image { path: "/x/y.png".into() };
         assert_eq!(parse_assign(&assignment_to_str(&b)), Some(b));
+
+        let c = Assignment::Folder { dir: "/pics/wallpapers".into(), interval_secs: 900 };
+        assert_eq!(parse_assign(&assignment_to_str(&c)), Some(c));
+        // missing interval falls back to the default
+        assert_eq!(
+            parse_assign("folder:/pics"),
+            Some(Assignment::Folder { dir: "/pics".into(), interval_secs: Assignment::DEFAULT_SLIDESHOW_SECS })
+        );
 
         assert_eq!(parse_assign("bogus"), None);
     }

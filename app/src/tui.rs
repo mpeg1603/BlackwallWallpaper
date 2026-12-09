@@ -41,6 +41,7 @@ const REFRESH_EVERY: Duration = Duration::from_millis(1500);
 enum Assign {
     Effect { id: String },
     Image { path: String },
+    Folder { dir: String, interval_secs: u64 },
 }
 
 /// What the browser panel currently points at.
@@ -60,6 +61,10 @@ struct AppState {
 
     // Effect params (defaults re-seeded on effect change; edited live).
     params: Vec<f32>,
+    /// When the last param tweak happened; a trailing-edge debounce flushes the
+    /// change to the daemon only after the user stops pressing keys (~350ms),
+    /// instead of one full set per keypress (which strobes the wallpaper).
+    params_dirty_at: Option<Instant>,
 
     // Outputs + daemon state.
     outputs: Vec<(String, u32, u32)>,
@@ -123,6 +128,7 @@ impl AppState {
             picker,
             preview_path: None,
             preview: None,
+            params_dirty_at: None,
         };
         st.seed_params_for_current_effect();
         Ok(st)
@@ -139,6 +145,11 @@ impl AppState {
             Some(Assign::Image { path }) => format!(
                 "image:{}",
                 Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.clone())
+            ),
+            Some(Assign::Folder { dir, interval_secs }) => format!(
+                "slideshow:{} every {}m",
+                Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| dir.clone()),
+                (interval_secs + 29) / 60
             ),
             None => "—".into(),
         }
@@ -205,6 +216,12 @@ fn query_daemon() -> Result<std::collections::HashMap<String, Assign>, String> {
                         map.insert(name.clone(), Assign::Image { path: p.to_string() });
                     }
                 }
+                Some("folder") => {
+                    if let Some(d) = a.get("dir").and_then(|d| d.as_str()) {
+                        let secs = a.get("interval_secs").and_then(|s| s.as_u64()).unwrap_or(1800);
+                        map.insert(name.clone(), Assign::Folder { dir: d.to_string(), interval_secs: secs });
+                    }
+                }
                 _ => {}
             }
         }
@@ -258,6 +275,9 @@ pub fn run(_initial_effect: &str) -> Result<(), String> {
 
         terminal.draw(|f| ui(f, &mut state)).map_err(|e| e.to_string())?;
 
+        // Debounced param flush (fires between polls while no keys are pressed).
+        flush_params_debounce(&mut state);
+
         if !event::poll(Duration::from_millis(60)).map_err(|e| e.to_string())? {
             continue;
         }
@@ -283,8 +303,18 @@ pub fn run(_initial_effect: &str) -> Result<(), String> {
                                     serde_json::Value::String(expanded.display().to_string())
                                 ),
                             );
+                        } else if expanded.is_dir() {
+                            // Directory => slideshow (30-minute rotation).
+                            apply(
+                                &mut state,
+                                &format!(
+                                    "{{\"kind\":\"folder\",\"dir\":{},\"interval_secs\":{}}}",
+                                    serde_json::Value::String(expanded.display().to_string()),
+                                    blackwall_core::config::Assignment::DEFAULT_SLIDESHOW_SECS
+                                ),
+                            );
                         } else {
-                            state.status = format!("not a file: {p}");
+                            state.status = format!("not a file or folder: {p}");
                         }
                     } else {
                         state.sel = BrowseSel::Effect(0);
@@ -298,7 +328,7 @@ pub fn run(_initial_effect: &str) -> Result<(), String> {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+            KeyCode::Char('q') | KeyCode::Esc => { flush_params_debounce(&mut state); break Ok(()); }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
 
             // Tab cycles panel focus: browser -> details -> outputs.
@@ -426,7 +456,9 @@ fn apply(state: &mut AppState, assignment_json: &str) {
     }
 }
 
-/// Adjust + immediately push param changes for the focused slider.
+/// Adjust the focused slider; the actual daemon push is debounced until the
+/// user pauses (see `flush_params_debounce`), so holding a key doesn't queue
+/// a storm of updates that strobe the wallpaper.
 fn send_params(state: &mut AppState, dir: f32) {
     let BrowseSel::Effect(_) = state.sel else { return };
     let row = state.details_row.saturating_sub(1); // row 0 is the description
@@ -434,7 +466,20 @@ fn send_params(state: &mut AppState, dir: f32) {
         return;
     }
     state.adjust_param(dir);
-    apply_selection(state);
+    state.params_dirty_at = Some(Instant::now());
+}
+
+/// Trailing-edge debounce: once no keypress touched a param for ~350ms, push
+/// the current values to the daemon exactly once. Also flushes on quit so the
+/// final position always lands.
+const PARAM_DEBOUNCE: Duration = Duration::from_millis(350);
+
+fn flush_params_debounce(state: &mut AppState) {
+    let Some(dirty) = state.params_dirty_at else { return };
+    if dirty.elapsed() >= PARAM_DEBOUNCE {
+        state.params_dirty_at = None;
+        apply_selection(state);
+    }
 }
 
 // ------------------------------------------------------------------- ui ------

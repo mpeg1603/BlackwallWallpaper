@@ -66,10 +66,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var p = (2.0 * frag.xy - u.resolution) / u.resolution.y;
     let t = u.time;
 
+    // Tunables: intensity, glitch rate, scanline strength, stream speed.
+    let glow_knob = max(u.p0.x, 0.05);
+    let glitch_rate = clamp(u.p0.y, 0.0, 3.0);
+    let scan_strength = clamp(u.p0.z, 0.0, 1.0);
+    let stream_speed = clamp(u.p0.w, 0.2, 4.0);
+
     // ---- glitch bursts: short windows where everything displaces ----
-    let burst_slot = floor(t * 1.7);
-    let burst_phase = fract(t * 1.7);
-    let burst_active = step(0.82, hash11(burst_slot)) * (1.0 - smoothstep(0.0, 0.35, burst_phase));
+    let burst_slot = floor(t * glitch_rate);
+    let burst_phase = fract(t * glitch_rate);
+    let burst_active = step(1.0 - 0.18 * glitch_rate, hash11(burst_slot)) * (1.0 - smoothstep(0.0, 0.35, burst_phase));
 
     // Horizontal tear during bursts: rows shift sideways.
     let tear_row = floor(p.y * 42.0);
@@ -84,7 +90,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Wall body: dense vertical data streams (columns of scrolling glyphs-noise).
     let col_id = floor((p.x + 4.0) * 90.0);
-    let col_speed = 2.0 + tick_hash(col_id, 3.7, t, 6.0) * 9.0;
+    let col_speed = (2.0 + tick_hash(col_id, 3.7, t, 6.0) * 9.0) * stream_speed;
     let dir = select(-1.0, 1.0, tick_hash(col_id, 9.1, t, 1.5) > 0.5);
     let scroll = p.y * 1.6 + t * col_speed * dir;
     let cell = vec2<f32>(col_id, floor(scroll * 14.0));
@@ -120,7 +126,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // ---- red wall color with hot core ----
     let red = vec3<f32>(1.00, 0.08, 0.10);
     let hot = vec3<f32>(1.00, 0.55, 0.45);
-    col += intensity * mix(red, hot, clamp(core * 0.9, 0.0, 1.0));
+    col += intensity * glow_knob * mix(red, hot, clamp(core * 0.9, 0.0, 1.0));
 
     // ---- RGB split during bursts (sample offset cheat on the same field) ----
     if (burst_active > 0.01) {
@@ -132,7 +138,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // ---- global CRT scanlines + vignette ----
-    let sl = 0.92 + 0.08 * sin(frag.y * 3.14159);
+    let sl = 1.0 - scan_strength * (0.08 + 0.08 * sin(frag.y * 3.14159));
     col *= sl;
     let vig = 1.0 - 0.45 * dot(p * 0.55, p * 0.55);
     col *= clamp(vig, 0.0, 1.0);
@@ -143,5 +149,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#,
-    params: &[],
+    params: &[
+        super::EffectParam { name: "Intensity", min: 0.2, max: 3.0, def: 1.0 },
+        super::EffectParam { name: "Glitch rate", min: 0.0, max: 3.0, def: 1.7 },
+        super::EffectParam { name: "Scanlines", min: 0.0, max: 1.0, def: 1.0 },
+        super::EffectParam { name: "Stream speed", min: 0.2, max: 4.0, def: 1.0 },
+    ],
 };

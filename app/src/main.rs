@@ -19,7 +19,7 @@ fn usage() -> ! {
          blackwall list\n    \
          blackwall daemon [--no-pause]\n    \
          blackwall effect <id> [--output NAME] [--params v0,...,v7] [--fps N]\n    \
-         blackwall img <path> [--output NAME]\n    \
+         blackwall img <path|folder> [--output NAME] [--interval 30m]\n    \
          blackwall query [--json]\n    \
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
@@ -31,6 +31,7 @@ fn usage() -> ! {
          EXAMPLES:\n    \
          blackwall daemon\n    \
          blackwall effect retrowave --output DP-3\n    \
+         blackwall img ~/Pictures/Wallpapers/trip --interval 20m\n    \
          blackwall query"
     );
     std::process::exit(2);
@@ -96,13 +97,14 @@ fn cmd_daemon(args: &mut dyn Iterator<Item = String>) {
     }
 }
 
-/// `blackwall effect <id>` / `blackwall img <path>` — set a wallpaper via the daemon.
+/// `blackwall effect <id>` / `blackwall img <path|folder>` — set a wallpaper via the daemon.
 fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
     let Some(value) = args.next() else { usage() };
 
     let mut output = None;
     let mut params: Option<Vec<f32>> = None;
     let mut fps: Option<u32> = None;
+    let mut interval_secs: u64 = blackwall_core::config::Assignment::DEFAULT_SLIDESHOW_SECS;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -117,6 +119,7 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
                 }
             }
             "--fps" => fps = args.next().and_then(|v| v.parse().ok()),
+            "--interval" => interval_secs = parse_interval(&args.next().unwrap_or_else(|| usage())),
             other => { eprintln!("unknown option '{other}'"); usage(); }
         }
     }
@@ -131,11 +134,19 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
                 std::process::exit(2);
             }
             let p = blackwall_core::config::expand_tilde(&value);
-            if !p.is_file() {
-                eprintln!("file not found: {}", p.display());
+            if p.is_dir() {
+                // Folder => slideshow assignment; the daemon owns rotation.
+                serde_json::json!({
+                    "kind": "folder",
+                    "dir": p.display().to_string(),
+                    "interval_secs": interval_secs,
+                })
+            } else if p.is_file() {
+                serde_json::json!({ "kind": "image", "path": p.display().to_string() })
+            } else {
+                eprintln!("not found: {}", p.display());
                 std::process::exit(1);
             }
-            serde_json::json!({ "kind": "image", "path": p.display().to_string() })
         }
     };
 
@@ -155,6 +166,21 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
             std::process::exit(1);
         }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+    }
+}
+
+/// Parse an interval spec: plain seconds, or with s/m/h suffix ("45s", "30m", "2h").
+fn parse_interval(s: &str) -> u64 {
+    let t = s.trim();
+    let (num, mult): (&str, u64) = match t.chars().last() {
+        Some('s') | Some('S') => (&t[..t.len() - 1], 1),
+        Some('m') | Some('M') => (&t[..t.len() - 1], 60),
+        Some('h') | Some('H') => (&t[..t.len() - 1], 3600),
+        _ => (t, 1),
+    };
+    match num.trim().parse::<u64>() {
+        Ok(v) if v > 0 => v * mult,
+        _ => { eprintln!("bad interval '{s}' (use e.g. 900, 45s, 30m, 2h)"); std::process::exit(2); }
     }
 }
 
@@ -186,6 +212,11 @@ fn cmd_query(args: &mut dyn Iterator<Item = String>) {
                     Some("image") => {
                         let p = a.and_then(|v| v.get("path")).and_then(serde_json::Value::as_str).unwrap_or("?");
                         format!("image:{p}")
+                    }
+                    Some("folder") => {
+                        let d = a.and_then(|v| v.get("dir")).and_then(serde_json::Value::as_str).unwrap_or("?");
+                        let secs = a.and_then(|v| v.get("interval_secs")).and_then(serde_json::Value::as_u64).unwrap_or(1800);
+                        format!("slideshow:{d} every {}m", (secs + 29) / 60)
                     }
                     _ => "(none)".into(),
                 };
