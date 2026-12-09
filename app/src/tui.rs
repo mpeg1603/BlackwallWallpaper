@@ -1,377 +1,716 @@
-//! `blackwall tui` — interactive effect switcher + per-output control via daemon.
+//! `blackwall tui` — remote control panel for a running daemon.
 //!
-//! Connects to running daemon over Unix domain socket; sends JSON commands for
-//! set/query/stop operations on individual outputs. Displays preview images inline
-//! when terminal supports graphics protocols (kitty/sixel/iTerm2).
+//! Layout (Option A): content browser (effects + images) | details panel with
+//! parameter sliders or an inline image preview | outputs panel showing every
+//! monitor's current assignment. All changes are sent to the daemon over its
+//! JSON socket (`blackwall_core::daemon::request`) and persist through restarts.
 
-use std::env;
-use std::io::{self, BufRead, Write};
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
-    execute, queue,
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
 
-use ratatui_image::{picker::Picker, Image as RatatuiImage}; // For inline image rendering.
+use blackwall_core::config::Config;
+use blackwall_core::daemon;
+use blackwall_core::effects;
+use blackwall_core::sinks::wayland::list_outputs;
 
+/// FPS cap choices (0 = compositor vsync only).
 const FPS_OPTS: [u32; 7] = [144, 120, 100, 60, 50, 30, 0];
-const WALLPAPER_DIR: &str = "/tmp/opencode/imgtest"; // Test assets location for now.
+/// Slider granularity in steps across a param's full range.
+const STEPS: f32 = 48.0;
+/// How often to refresh daemon state in the background (for external changes).
+const REFRESH_EVERY: Duration = Duration::from_millis(1500);
 
-pub fn run(initial_effect: &str) -> Result<(), String> {
-    enable_raw_mode().map_err(|e| e.to_string())?;
-    
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
-    
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+// ---------------------------------------------------------------- state ------
 
-    // Detect graphics protocol from environment.
-    let _protocol_type = detect_graphics_protocol();
-    
-    // Load state: effects + outputs via daemon socket query.
-    let mut app_state = AppState::new(initial_effect)?;
-
-    loop {
-        if app_state.dirty {
-            terminal.draw(|f| ui(f, &app_state)).map_err(|e| e.to_string())?;
-            app_state.dirty = false;
-        }
-
-        if !event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? { continue; }
-        
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue };
-        if key.kind != KeyEventKind::Press { continue; }
-
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => break,
-            
-            // Tab cycles focus between effects list and output selector.
-            KeyCode::Tab => { app_state.focus = (app_state.focus + 1) % 2; app_state.dirty = true; }
-
-            // Up/Down navigate within current context.
-            KeyCode::Up | KeyCode::Char('k') => {
-                match app_state.focus {
-                    0 => app_state.scroll_up(), // Effects list scroll up
-                    _ => app_state.cycle_output_prev(), // Previous output
-                }
-                app_state.dirty = true;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                match app_state.focus {
-                    0 => app_state.scroll_down(), // Effects list scroll down
-                    _ => app_state.cycle_output_next(), // Next output
-                }
-                app_state.dirty = true;
-            }
-
-            // Left/Right adjust effect selection.
-            KeyCode::Left | KeyCode::Char('h') if app_state.focus == 0 => {
-                app_state.select_prev_effect(); app_state.dirty = true;
-            }
-            KeyCode::Right | KeyCode::Char('l') if app_state.focus == 0 => {
-                app_state.select_next_effect(); app_state.dirty = true;
-            }
-
-            // 'm' cycles monitor target (Option A: separate selector).
-            KeyCode::Char('m') => {
-                if !app_state.outputs.is_empty() { app_state.cycle_output_next(); app_state.dirty = true; }
-            }
-
-            // Enter applies current effect to selected output.
-            KeyCode::Enter => {
-                if let Some(output_name) = app_state.selected_output_name() {
-                    let eff_id = &app_state.effects[app_state.sel_effect].id;
-                    match send_command(&format!(
-                        "{{\"assignment\":{{\"kind\":\"effect\",\"id\":\"{eff_id}\",\"params\":[]}},\"target\":\"{}\"}}",
-                        output_name
-                    )) {
-                        Ok(response) => { eprintln!("Applied: {}", response.trim()); }
-                        Err(e) => eprintln!("Command failed: {e}"),
-                    };
-                    // Refresh state after apply.
-                    std::thread::sleep(Duration::from_millis(100));
-                    app_state.refresh().ok();
-                    app_state.dirty = true;
-                }
-            }
-
-            _ => {}
-        }
-    }
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    
-    Ok(())
+#[derive(Clone, Debug)]
+enum Assign {
+    Effect { id: String },
+    Image { path: String },
 }
 
-fn detect_graphics_protocol() -> &'static str {
-    if env::var("KITTY_WINDOW_ID").is_ok() { "kitty" }
-    else if env::var("ITERM_SESSION_ID").is_ok() || env::var("TERM_PROGRAM") == Ok("iTerm.app".into()) { "iterm2" }
-    else if term_supports_sixel() { "sixels" }
-    else { "halfblocks" }
+/// What the browser panel currently points at.
+#[derive(Clone, Debug, PartialEq)]
+enum BrowseSel {
+    Effect(usize),
+    Image(usize),
+    PathInput, // typing a raw path in the prompt line
 }
-
-fn term_supports_sixel() -> bool {
-    env::var("COLORTERM").map(|ct| ct == "truecolor").unwrap_or(false) 
-        || env::var("TERM").map(|t| t.contains("sixel")).unwrap_or(false)
-}
-
-#[derive(Debug)]
-struct EffectInfo { id: String, name: String }
-
-#[derive(Debug)]
-struct OutputInfo { name: String, res_x: u32, res_y: u32 }
 
 struct AppState {
-    effects: Vec<EffectInfo>,
-    outputs: Vec<OutputInfo>,
-    cur_output: usize,
-    sel_effect: usize,
-    focus: u8, // 0=effects list, 1=output selector
-    
+    // Browser.
+    images: Vec<PathBuf>,
+    sel: BrowseSel,
+    tab_images: bool, // false = effects tab, true = images tab
+    path_input: String,
+
+    // Effect params (defaults re-seeded on effect change; edited live).
+    params: Vec<f32>,
+
+    // Outputs + daemon state.
+    outputs: Vec<(String, u32, u32)>,
+    assignments: std::collections::HashMap<String, Assign>,
+    sel_output: usize,
+
     fps_idx: usize,
-    dirty: bool,
+    focus: u8, // 0 browser | 1 details/params | 2 outputs
+    /// Focused row inside the details panel (0 = description, then params).
+    details_row: usize,
+    daemon_ok: bool,
+    status: String,
+    last_refresh: Instant,
+
+    // Inline image preview (rebuilt when the selected image changes).
+    picker: Option<ratatui_image::picker::Picker>,
+    preview_path: Option<PathBuf>,
+    preview: Option<PreviewData>,
+}
+
+struct PreviewData {
+    protocol: ratatui_image::protocol::Protocol,
+    /// Panel dims the protocol was encoded for; rebuild when they change.
+    built_for: (u16, u16),
+    info: String,
 }
 
 impl AppState {
-    fn new(initial_effect: &str) -> Result<Self, String> {
-        // Query daemon for effects and outputs.
-        let effects = fetch_effects()?;
-        let outputs = list_outputs()?;
-        
-        // Find initial effect index.
-        let sel_effect = effects.iter().position(|e| e.id.eq_ignore_ascii_case(initial_effect)).unwrap_or(0);
+    fn new() -> Result<Self, String> {
+        let cfg = Config::load();
+        let images = scan_wallpapers(&cfg.wallpapers_dir);
+        let outputs = list_outputs().map_err(|e| e.to_string())?;
 
-        Ok(Self {
-            effects, outputs, cur_output: 0, sel_effect, focus: 0, fps_idx: 5, dirty: true,
-        })
+        // Query the daemon; failure is non-fatal (UI shows a banner + retry).
+        let (assignments, daemon_ok) = match query_daemon() {
+            Ok(map) => (map, true),
+            Err(e) => {
+                eprintln!("[blackwall tui] {e}");
+                (std::collections::HashMap::new(), false)
+            }
+        };
+
+        // Terminal graphics for previews; None => text-only details panel.
+        let picker = ratatui_image::picker::Picker::from_query_stdio().ok();
+
+        let mut st = Self {
+            images,
+            sel: BrowseSel::Effect(0),
+            tab_images: false,
+            path_input: String::new(),
+            params: vec![],
+            outputs,
+            assignments,
+            sel_output: 0,
+            fps_idx: 5, // 30 fps default
+            focus: 0,
+            details_row: 0,
+            daemon_ok,
+            status: if daemon_ok { "connected".into() } else { "daemon offline — press r to retry".into() },
+            last_refresh: Instant::now(),
+            picker,
+            preview_path: None,
+            preview: None,
+        };
+        st.seed_params_for_current_effect();
+        Ok(st)
     }
 
-    fn selected_output_name(&self) -> Option<&str> {
-        self.outputs.get(self.cur_output).map(|o| o.name.as_str())
+    fn selected_output(&self) -> Option<&str> {
+        self.outputs.get(self.sel_output).map(|o| o.0.as_str())
     }
 
-    fn scroll_up(&mut self) {}
-    fn scroll_down(&mut self) {}
-
-    fn select_prev_effect(&mut self) { if self.sel_effect > 0 { self.sel_effect -= 1; }}
-    fn select_next_effect(&mut self) { if self.sel_effect + 1 < self.effects.len() { self.sel_effect += 1; }}
-    
-    fn cycle_output_prev(&mut self) { 
-        if !self.outputs.is_empty() { self.cur_output = (self.cur_output + self.outputs.len() - 1) % self.outputs.len(); }
-    }
-    
-    fn cycle_output_next(&mut self) { 
-        if !self.outputs.is_empty() { self.cur_output = (self.cur_output + 1) % self.outputs.len(); }
-    }
-
-    fn refresh(&mut self) -> Result<(), String> { /* TODO: Re-query state from daemon */ Ok(()) }
-}
-
-fn fetch_effects() -> Result<Vec<EffectInfo>, String> {
-    // Try to query daemon first.
-    match send_command(r#"{"cmd":"query"}"#) {
-        Ok(response) => parse_effect_response(&response)?,
-        Err(_) => {
-            // Fallback to static list if daemon unavailable.
-            eprintln!("Warning: Daemon not available, using built-in effects");
-            Ok(vec![
-                EffectInfo { id: "aurora".into(), name: "Aurora Borealis".into() },
-                EffectInfo { id: "retrowave".into(), name: "Retrowave Sunset".into() },
-                EffectInfo { id: "blackwall".into(), name: "Cyberpunk Blackwall".into() },
-            ])
+    /// Current assignment string for the browser selection (for status line).
+    fn assign_for(&self, out: &str) -> String {
+        match self.assignments.get(out) {
+            Some(Assign::Effect { id }) => format!("effect:{id}"),
+            Some(Assign::Image { path }) => format!(
+                "image:{}",
+                Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.clone())
+            ),
+            None => "—".into(),
         }
     }
-}
 
-fn parse_effect_response(json_str: &str) -> Result<Vec<EffectInfo>, String> {
-    let parsed: serde_json::Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Invalid JSON from daemon: {e}"))?;
-    
-    // Extract effects array.
-    let arr = parsed["effects"].as_array()
-        .ok_or("Response missing 'effects' field")?;
-    
-    let mut result = Vec::new();
-    for item in arr {
-        if let Some(id) = item["id"].as_str() {
-            let name = item["name"].as_str().unwrap_or(id);
-            result.push(EffectInfo { id: id.into(), name: name.into() });
+    fn seed_params_for_current_effect(&mut self) {
+        if let BrowseSel::Effect(i) = &self.sel {
+            if let Some(eff) = effects::all().get(*i) {
+                let mut u = blackwall_core::engine::Uniforms::default();
+                effects::seed_params(eff, &mut u);
+                self.params = u.params.to_vec();
+            }
+        }
+        self.details_row = 0;
+    }
+
+    fn move_browser(&mut self, dir: i32) {
+        let (len, cur) = match &self.sel {
+            BrowseSel::Effect(i) => (effects::all().len(), *i),
+            BrowseSel::Image(i) => (self.images.len(), *i),
+            BrowseSel::PathInput => return,
+        };
+        if len == 0 {
+            return;
+        }
+        let next = (cur as i32 + dir).clamp(0, len as i32 - 1) as usize;
+        self.sel = match &self.sel {
+            BrowseSel::Effect(_) => BrowseSel::Effect(next),
+            _ => BrowseSel::Image(next),
+        };
+        if matches!(self.sel, BrowseSel::Effect(_)) {
+            self.seed_params_for_current_effect();
+        } else {
+            self.preview_path = None; // force preview rebuild in ui()
         }
     }
-    
-    Ok(result)
-}
 
-fn list_outputs() -> Result<Vec<OutputInfo>, String> {
-    // Query daemon for outputs.
-    match send_command(r#"{"cmd":"query"}"#) {
-        Ok(response) => parse_output_response(&response)?,
-        Err(_) => {
-            // Fallback to hardcoded defaults (will be replaced with hyprctl later).
-            eprintln!("Warning: Daemon not available for outputs");
-            Ok(vec![
-                OutputInfo { name: "DP-3".into(), res_x: 2560, res_y: 1080 },
-                OutputInfo { name: "HDMI-A-1".into(), res_x: 1080, res_y: 1920 },
-            ])
+    fn adjust_param(&mut self, dir: f32) {
+        let BrowseSel::Effect(i) = self.sel else { return };
+        let Some(eff) = effects::all().get(i) else { return };
+        let row = self.details_row.saturating_sub(1); // row 0 is the description
+        if row >= eff.params.len() || row >= self.params.len() {
+            return;
         }
+        let p = &eff.params[row];
+        let span = p.max - p.min;
+        self.params[row] = (self.params[row] + dir * span / STEPS).clamp(p.min, p.max);
     }
 }
 
-fn parse_output_response(json_str: &str) -> Result<Vec<OutputInfo>, String> {
-    let parsed: serde_json::Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Invalid JSON from daemon: {e}"))?;
-    
-    // Extract outputs array.
-    let arr = parsed["outputs"].as_array()
-        .ok_or("Response missing 'outputs' field")?;
-    
-    let mut result = Vec::new();
-    for item in arr {
-        if let Some(name) = item["name"].as_str() {
-            let res_x = item["width"].as_u64().unwrap_or(0) as u32;
-            let res_y = item["height"].as_u64().unwrap_or(0) as u32;
-            result.push(OutputInfo { name: name.into(), res_x, res_y });
+fn query_daemon() -> Result<std::collections::HashMap<String, Assign>, String> {
+    let v = daemon::request(&serde_json::json!({"cmd": "query"}))?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(obj) = v.get("assignments").and_then(|a| a.as_object()) {
+        for (name, a) in obj {
+            match a.get("kind").and_then(|k| k.as_str()) {
+                Some("effect") => {
+                    if let Some(id) = a.get("id").and_then(|i| i.as_str()) {
+                        map.insert(name.clone(), Assign::Effect { id: id.to_string() });
+                    }
+                }
+                Some("image") => {
+                    if let Some(p) = a.get("path").and_then(|p| p.as_str()) {
+                        map.insert(name.clone(), Assign::Image { path: p.to_string() });
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    
-    Ok(result)
+    Ok(map)
 }
 
-fn daemon_socket_path() -> PathBuf {
-    // Use XDG_RUNTIME_DIR if available.
-    let runtime_dir = env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| "/tmp".to_string());
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("{runtime_dir}/blackwall-{uid}.sock"))
+fn scan_wallpapers(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") && p.is_file() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
-fn send_command(json_cmd: &str) -> Result<String, String> {
-    let sock_path = daemon_socket_path();
-    
-    // Try connecting to socket.
-    let mut stream = UnixStream::connect(&sock_path)
-        .map_err(|e| format!("Cannot connect to {} ({e})", sock_path.display()))?;
-    
-    writeln!(stream, "{json_cmd}")
-        .map_err(|e| format!("Write failed: {e}"))?;
-    
-    // Read response (single line expected).
-    let reader = stream.try_clone()
-        .map_err(|_| "Socket clone failed".to_string())?;
-    let mut buf_reader = std::io::BufReader::new(reader);
-    
-    let mut response = String::new();
-    buf_reader.read_line(&mut response)
-        .map_err(|e| format!("Read failed: {e}"))?;
-    
-    Ok(response.trim().to_string())
+// ---------------------------------------------------------------- driver -----
+
+pub fn run(_initial_effect: &str) -> Result<(), String> {
+    let mut state = AppState::new()?;
+
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
+
+    let result: Result<(), String> = loop {
+        // Periodic daemon refresh picks up changes made outside the TUI.
+        if state.last_refresh.elapsed() > REFRESH_EVERY {
+            match query_daemon() {
+                Ok(map) => {
+                    state.assignments = map;
+                    state.daemon_ok = true;
+                    state.status = "connected".into();
+                }
+                Err(e) => {
+                    state.daemon_ok = false;
+                    state.status = format!("daemon offline: {e}");
+                }
+            }
+            state.last_refresh = Instant::now();
+        }
+
+        terminal.draw(|f| ui(f, &mut state)).map_err(|e| e.to_string())?;
+
+        if !event::poll(Duration::from_millis(60)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        // Path-input mode swallows most keys.
+        if state.sel == BrowseSel::PathInput {
+            match key.code {
+                KeyCode::Esc => { state.sel = BrowseSel::Effect(0); state.path_input.clear(); }
+                KeyCode::Enter => {
+                    let p = std::mem::take(&mut state.path_input);
+                    if !p.trim().is_empty() {
+                        apply(&mut state, &format!("{{\"kind\":\"image\",\"path\":{}}}", serde_json::Value::String(p)));
+                    } else {
+                        state.sel = BrowseSel::Effect(0);
+                    }
+                }
+                KeyCode::Backspace => { state.path_input.pop(); }
+                KeyCode::Char(c) => state.path_input.push(c),
+                _ => {}
+            }
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
+
+            // Tab cycles panel focus: browser -> details -> outputs.
+            KeyCode::Tab => { state.focus = (state.focus + 1) % 3; }
+
+            // Navigation within the focused panel.
+            KeyCode::Up | KeyCode::Char('k') => match state.focus {
+                0 => state.move_browser(-1),
+                1 => state.details_row = state.details_row.saturating_sub(1),
+                _ => cycle_output(&mut state, -1),
+            },
+            KeyCode::Down | KeyCode::Char('j') => match state.focus {
+                0 => state.move_browser(1),
+                1 => {
+                    let rows = param_rows(&state.sel);
+                    if state.details_row < rows.saturating_sub(1) {
+                        state.details_row += 1;
+                    }
+                }
+                _ => cycle_output(&mut state, 1),
+            },
+
+            // Switch browser tabs.
+            KeyCode::Char('e') if state.focus == 0 => { state.tab_images = false; state.sel = BrowseSel::Effect(0); }
+            KeyCode::Char('w') if state.focus == 0 => { state.tab_images = true; state.sel = if state.images.is_empty() { BrowseSel::PathInput } else { BrowseSel::Image(0) }; }
+
+            // Raw path input for a wallpaper outside the wallpapers dir.
+            KeyCode::Char('i') if state.focus == 0 => { state.path_input.clear(); state.sel = BrowseSel::PathInput; }
+
+            // Apply to the selected output.
+            KeyCode::Enter => apply_selection(&mut state),
+
+            // Params: left/right adjust when details focused.
+            KeyCode::Left | KeyCode::Char('h') if state.focus == 1 => { send_params(&mut state, -1.0); }
+            KeyCode::Right | KeyCode::Char('l') if state.focus == 1 => { send_params(&mut state, 1.0); }
+
+            // Output target cycle.
+            KeyCode::Char('o') => cycle_output(&mut state, 1),
+
+            // FPS cap (applied with the next set command).
+            KeyCode::Char('f') => state.fps_idx = (state.fps_idx + 1) % FPS_OPTS.len(),
+
+            // Manual refresh.
+            KeyCode::Char('r') => match query_daemon() {
+                Ok(map) => { state.assignments = map; state.daemon_ok = true; state.status = "connected".into(); }
+                Err(e) => { state.daemon_ok = false; state.status = format!("daemon offline: {e}"); }
+            },
+
+            _ => {}
+        }
+    };
+
+    disable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen).map_err(|e| e.to_string())?;
+    result
 }
 
-fn ui(f: &mut Frame, state: &AppState) {
+fn param_rows(sel: &BrowseSel) -> usize {
+    match sel {
+        BrowseSel::Effect(i) => effects::all().get(*i).map(|e| e.params.len() + 1).unwrap_or(0), // +1 = description row
+        _ => 0,
+    }
+}
+
+fn cycle_output(state: &mut AppState, dir: i32) {
+    if state.outputs.is_empty() {
+        return;
+    }
+    let n = state.outputs.len() as i32;
+    state.sel_output = (state.sel_output as i32 + dir).rem_euclid(n) as usize;
+}
+
+/// Apply the browser selection to the selected output via the daemon.
+fn apply_selection(state: &mut AppState) {
+    match &state.sel {
+        BrowseSel::Effect(i) => {
+            if let Some(eff) = effects::all().get(*i) {
+                apply(
+                    state,
+                    &format!(
+                        "{{\"kind\":\"effect\",\"id\":\"{}\",\"params\":{}}}",
+                        eff.id,
+                        params_json(&state.params)
+                    ),
+                );
+            }
+        }
+        BrowseSel::Image(i) => {
+            if let Some(p) = state.images.get(*i) {
+                apply(state, &format!("{{\"kind\":\"image\",\"path\":{}}}", serde_json::Value::String(p.display().to_string())));
+            }
+        }
+        BrowseSel::PathInput => {} // handled in input loop
+    }
+}
+
+fn params_json(params: &[f32]) -> String {
+    let arr: Vec<serde_json::Value> = params.iter().map(|v| serde_json::json!(v)).collect();
+    serde_json::Value::Array(arr).to_string()
+}
+
+/// Push an assignment JSON to the daemon for the selected output.
+fn apply(state: &mut AppState, assignment_json: &str) {
+    let Some(target) = state.selected_output().map(|s| s.to_string()) else {
+        state.status = "no outputs available".into();
+        return;
+    };
+    let req = serde_json::json!({
+        "cmd": "set",
+        "target": target,
+        "assignment": serde_json::from_str::<serde_json::Value>(assignment_json).unwrap_or_default(),
+        "fps": FPS_OPTS[state.fps_idx],
+    });
+    match daemon::request(&req) {
+        Ok(v) if v.get("ok").and_then(|o| o.as_bool()) == Some(true) => {
+            let applied = serde_json::to_string(v.get("applied").unwrap_or(&serde_json::Value::Null)).unwrap_or_default();
+            state.status = format!("applied to {applied}");
+            // Reflect locally right away (before the next refresh tick).
+            if let Ok(map) = query_daemon() {
+                state.assignments = map;
+            }
+        }
+        Ok(v) => state.status = v.get("error").and_then(|e| e.as_str()).unwrap_or("daemon rejected request").to_string(),
+        Err(e) => state.status = format!("daemon unreachable: {e}"),
+    }
+}
+
+/// Adjust + immediately push param changes for the focused slider.
+fn send_params(state: &mut AppState, dir: f32) {
+    let BrowseSel::Effect(_) = state.sel else { return };
+    let row = state.details_row.saturating_sub(1); // row 0 is the description
+    if row >= state.params.len() {
+        return;
+    }
+    state.adjust_param(dir);
+    apply_selection(state);
+}
+
+// ------------------------------------------------------------------- ui ------
+
+fn ui(f: &mut Frame, state: &mut AppState) {
     f.render_widget(Clear, f.area());
 
-    let outer = Layout::default()
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(3)])
+        .constraints([Constraint::Min(5), Constraint::Length(3)])
         .split(f.area());
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-        .split(outer[0]);
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(45), Constraint::Percentage(25)])
+        .split(rows[0]);
 
-    render_effects_list(f, cols[0], state);
-    
-    // Render image preview on right panel.
-    render_image_preview(f, cols[1], state)
-        .unwrap_or_else(|_| render_fallback_text(f, cols[1]));
-
-    render_footer(f, outer[1], state);
+    render_browser(f, cols[0], state);
+    render_details(f, cols[1], state);
+    render_outputs(f, cols[2], state);
+    render_footer(f, rows[1], state);
 }
 
-fn render_effects_list(f: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
-    let items: Vec<ListItem> = state.effects.iter().enumerate().map(|(i, eff)| {
-        let marker = if i == state.sel_effect && state.focus == 0 { "▶ " } else { "  " };
-        ListItem::new(Line::from(vec![Span::raw(marker), Span::styled(eff.name.clone(), Style::default())]))
-    }).collect();
-
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Effects ")
-            .title_bottom(Line::from(vec![Span::raw(" ↑↓ navigate  m output  f fps ").dim()]))
-    );
-    f.render_widget(list, area);
+fn panel_border<'a>(title: &'a str, focused: bool) -> Block<'a> {
+    let style = if focused {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    Block::default().borders(Borders::ALL).border_style(style).title(format!(" {title} "))
 }
 
-fn render_image_preview(f: &mut Frame, _area: ratatui::layout::Rect, state: &AppState) -> Result<(), String> {
-    // For animated webp/gif wallpapers in test directory.
-    let preview_path = PathBuf::from(WALLPAPER_DIR).join("anim.webp");
-    
-    if !preview_path.exists() {
-        return Err(format!("Preview not found: {}", preview_path.display()));
+fn render_browser(f: &mut Frame, area: Rect, state: &AppState) {
+    let mut lines = Vec::new();
+
+    // Tab headers.
+    let eff_tab = if !state.tab_images { "▶ Effects" } else { "  Effects" };
+    let img_tab = if state.tab_images { "▶ Images" } else { "  Images" };
+    lines.push(Line::from(vec![
+        Span::styled(eff_tab, Style::default().fg(if !state.tab_images { Color::White } else { Color::DarkGray }).add_modifier(Modifier::BOLD)),
+        Span::raw("   "),
+        Span::styled(img_tab, Style::default().fg(if state.tab_images { Color::White } else { Color::DarkGray }).add_modifier(Modifier::BOLD)),
+    ]));
+    lines.push(Line::from(""));
+
+    let current = state.selected_output().map(|o| state.assign_for(o)).unwrap_or_default();
+
+    if !state.tab_images {
+        for (i, e) in effects::all().iter().enumerate() {
+            let selected = matches!(state.sel, BrowseSel::Effect(j) if j == i);
+            let running = current.contains(&format!("effect:{}", e.id)) && state.focus != 1;
+            let marker = if selected { "▶ " } else { "  " };
+            let name_style = if selected {
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            } else if running {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(Color::Cyan)),
+                Span::styled(e.name.to_string(), name_style),
+                Span::styled(if running { " ●" } else { "" }, Style::default().fg(Color::Green)),
+            ]));
+        }
+    } else {
+        if state.images.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("no wallpapers found in {}", Config::load().wallpapers_dir.display()),
+                Style::default().dim(),
+            )));
+            lines.push(Line::from(Span::styled("press 'i' to type a path", Style::default().dim())));
+        }
+        for (i, p) in state.images.iter().enumerate() {
+            let selected = matches!(state.sel, BrowseSel::Image(j) if j == i);
+            let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            let running = current.contains(&name);
+            let marker = if selected { "▶ " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(Color::Cyan)),
+                Span::styled(name, if selected || running { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
+                Span::styled(if running { " ●" } else { "" }, Style::default().fg(Color::Green)),
+            ]));
+        }
     }
 
-    // Load the image for ratatui rendering.
-    use std::fs::File;
-    let file = File::open(&preview_path)
-        .map_err(|e| format!("Failed to open {}: {e}", preview_path.display()))?;
-    
-    let dyn_img = match preview_path.extension().and_then(|s| s.to_str()) {
-        Some("png") | Some("jpg") | Some("jpeg") => image::ImageReader::open(&preview_path)?.decode(),
-        _ => return Err("Unsupported format for static preview".into()),
-    }.map_err(|e| e.to_string())?;
-
-    // Use ratatui-image to render it.
-    use ratatui_image::{resize, Resize};
-    
-    let picker = Picker::halfblocks(); // Placeholder protocol detection.
-    
-    let size = match _area.size() {
-        (Some(w), Some(h)) => (w as u32, h as u32),
-        _ => return Err("Invalid area size".into()),
-    };
-
-    let img_widget = RatatuiImage::new(&dyn_img); // Simplified - should use proper picker.
-    
-    // TODO: Proper integration with ratatui-image StatefulImage or Image widget.
-    Ok(())
+    let para = Paragraph::new(lines).block(panel_border("blackwall — browse", state.focus == 0));
+    f.render_widget(para, area);
 }
 
-fn render_fallback_text(f: &mut Frame, area: ratatui::layout::Rect) {
-    let msg = Line::from(Span::styled("(Image preview unavailable)", Style::default().dim()));
-    f.render_widget(Paragraph::new(msg).block(Block::default().borders(Borders::ALL)), area);
+fn render_details(f: &mut Frame, area: Rect, state: &mut AppState) {
+    match state.sel {
+        BrowseSel::Effect(i) => render_effect_details(f, area, state, i),
+        _ => render_image_details(f, area, state),
+    }
 }
 
-fn render_footer(f: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
-    let output_str = if state.outputs.is_empty() { "no outputs".to_string() } else {
-        format!("{} {}x{}", 
-            state.outputs[state.cur_output].name, 
-            state.outputs[state.cur_output].res_x, 
-            state.outputs[state.cur_output].res_y
-        )
+fn render_effect_details(f: &mut Frame, area: Rect, state: &AppState, idx: usize) {
+    let Some(eff) = effects::all().get(idx) else { return };
+    let mut lines = vec![
+        Line::from(Span::styled(eff.description.to_string(), Style::default().italic())),
+        Line::from(""),
+    ];
+
+    if eff.params.is_empty() {
+        lines.push(Line::from(Span::styled("no tunable settings", Style::default().dim())));
+    }
+    for (i, p) in eff.params.iter().enumerate() {
+        let v = state.params.get(i).copied().unwrap_or(p.def);
+        let ratio = ((v - p.min) / (p.max - p.min)).clamp(0.0, 1.0);
+        let bar_w = area.width.saturating_sub(26) as usize;
+        let filled = (ratio * bar_w as f32).round() as usize;
+        let selected = state.focus == 1 && state.details_row == i + 1;
+
+        lines.push(Line::from(vec![
+            Span::styled(if selected { "❱ " } else { "  " }, Style::default().fg(Color::Cyan)),
+            Span::styled(format!("{:<14}", p.name), if selected { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
+            Span::styled("▰".repeat(filled), Style::default().fg(if eff.params.len() > 4 { Color::Magenta } else { Color::Blue })),
+            Span::styled("▱".repeat(bar_w.saturating_sub(filled)), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {v:.2}"), Style::default().fg(Color::Yellow)),
+        ]));
+    }
+
+    let title = format!(" {} settings ", eff.name);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        panel_border(&title, state.focus == 1)
+            .title_bottom(Line::from(Span::styled(" ←→ adjust (live)  Enter apply ", Style::default().fg(Color::DarkGray)))),
+    );
+    f.render_widget(para, area);
+}
+
+fn render_image_details(f: &mut Frame, area: Rect, state: &mut AppState) {
+    // Path input prompt.
+    if state.sel == BrowseSel::PathInput {
+        let para = Paragraph::new(vec![
+            Line::from(Span::styled("Wallpaper path (Enter to apply, Esc to cancel):", Style::default().dim())),
+            Line::from(""),
+            Line::from(format!("{}▏", state.path_input)),
+        ])
+        .block(panel_border(" image path ", true));
+        f.render_widget(para, area);
+        return;
+    }
+
+    let Some(idx) = (match &state.sel { BrowseSel::Image(i) => Some(*i), _ => None }) else {
+        // Fallback: nothing selected (empty dir).
+        let para = Paragraph::new(Line::from(Span::styled("select an image to preview", Style::default().dim())))
+            .block(panel_border(" preview ", state.focus == 1));
+        f.render_widget(para, area);
+        return;
     };
+
+    let path = state.images.get(idx).cloned();
+    let Some(path) = path else { return };
+
+    // Rebuild the inline preview only when the selection changes.
+    if state.preview_path.as_deref() != Some(path.as_path()) || state.picker.is_none() {
+        state.preview = None;
+        state.preview_path = Some(path.clone());
+    }
+
+    let needs_build = state.preview.is_none();
+    if needs_build {
+        match build_preview(&path, inner_area0(area)) {
+            Ok(pd) => state.preview = Some(pd),
+            Err(e) => {
+                let para = Paragraph::new(Line::from(Span::styled(format!("preview unavailable: {e}"), Style::default().dim())))
+                    .block(panel_border(" preview ", state.focus == 1));
+                f.render_widget(para, area);
+                return;
+            }
+        }
+    }
+
+    if state.preview.is_none() {
+        return;
+    }
+    // Reserve the top lines for file info, render the image below.
+    let inner = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if state.focus == 1 { Style::default().fg(Color::Cyan) } else { Style::default().fg(Color::DarkGray) })
+        .title(format!(" {} ", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
+    let inner_area = inner.inner(area);
+    f.render_widget(inner, area);
+
+    if state.picker.is_some() {
+        use ratatui_image::Image as RatatuiImageWidget;
+        // Rebuild against the actual inner size when the panel changed shape.
+        let needs_rebuild = state.preview.as_ref().map(|pd| pd.built_for != (inner_area.width, inner_area.height)).unwrap_or(true);
+        if needs_rebuild {
+            state.preview = build_preview(&path, inner_area).ok();
+        }
+        let Some(data) = &state.preview else { return };
+        let img_h = data.built_for.1.saturating_sub(2).max(1); // leave room for info line
+        f.render_widget(RatatuiImageWidget::new(&data.protocol), ratatui::layout::Rect {
+            x: inner_area.x + 1,
+            y: inner_area.y + 1,
+            width: data.built_for.0.saturating_sub(2).max(1),
+            height: img_h,
+        });
+        if !data.info.is_empty() {
+            f.render_widget(Paragraph::new(Line::from(Span::styled(&data.info, Style::default().dim()))), ratatui::layout::Rect {
+                x: inner_area.x + 1,
+                y: inner_area.y + img_h,
+                width: data.built_for.0.saturating_sub(2).max(1),
+                height: 1,
+            });
+        }
+    } else if let Some(data) = &state.preview {
+        // No graphics protocol: show file info as text.
+        let para = Paragraph::new(Line::from(Span::styled(&data.info, Style::default().dim())))
+            .block(Block::default());
+        f.render_widget(para, inner_area);
+    }
+}
+
+fn inner_area0(area: Rect) -> Rect {
+    ratatui::layout::Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) }
+}
+
+/// Decode frame 0 of an image file and encode it for the terminal's protocol.
+fn build_preview(path: &Path, area: Rect) -> Result<PreviewData, String> {
+    let frames = blackwall_core::images::decode(path).map_err(|e| e.to_string())?;
+    let info = if frames.frame_count > 1 {
+        let total_s: f64 = frames.durations_ms.iter().sum::<u32>() as f64 / 1000.0;
+        format!("{}x{} · {} frames · {:.1}s loop", frames.width, frames.height, frames.frame_count, total_s)
+    } else {
+        format!("{}x{}", frames.width, frames.height)
+    };
+
+    let rgba = image::RgbaImage::from_raw(frames.width, frames.height, frames.rgba[..frames.width as usize * frames.height as usize * 4].to_vec())
+        .ok_or_else(|| "frame buffer size mismatch".to_string())?;
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+
+    let picker = ratatui_image::picker::Picker::from_query_stdio().map_err(|e| e.to_string())?;
+    let fs = picker.font_size();
+    // Target size in cells within the given inner area.
+    let cols = ((area.width as u32 / fs.width.max(1) as u32).max(1)) as u16;
+    let rows = ((area.height.saturating_sub(2) as u32 / fs.height.max(1) as u32).max(1)) as u16;
+    let size = ratatui::layout::Size::new(cols, rows);
+
+    let protocol = picker.new_protocol(dyn_img, size, ratatui_image::Resize::Fit(None)).map_err(|e| e.to_string())?;
+    Ok(PreviewData { protocol, built_for: (area.width, area.height), info })
+}
+
+fn render_outputs(f: &mut Frame, area: Rect, state: &AppState) {
+    let mut lines = Vec::new();
+    if state.outputs.is_empty() {
+        lines.push(Line::from(Span::styled("no outputs detected", Style::default().dim())));
+    }
+    for (i, (name, w, h)) in state.outputs.iter().enumerate() {
+        let selected = i == state.sel_output;
+        let marker = if selected { "▶ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{name}"),
+                if selected { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() },
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(format!("   {w}x{h}  {}", state.assign_for(name)), Style::default().dim())));
+    }
+
+    let para = Paragraph::new(lines).block(
+        panel_border(" outputs ", state.focus == 2)
+            .title_bottom(Line::from(Span::styled(" o cycle target ", Style::default().fg(Color::DarkGray)))),
+    );
+    f.render_widget(para, area);
+}
+
+fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
+    let fps = FPS_OPTS[state.fps_idx];
+    let status_color = if state.daemon_ok { Color::Green } else { Color::Red };
 
     let line = Line::from(vec![
-        Span::raw("Output "),
-        Span::styled(output_str, Style::default().fg(Color::Green).bold()),
-        Span::raw("   |   q quit  Tab focus  ↑↓ select"),
+        Span::styled(" target ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            state.selected_output().unwrap_or("?").to_string(),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  fps {}  ", if fps == 0 { "vsync".into() } else { format!("{fps}") }), Style::default().fg(Color::Yellow)),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(format!(" {} ", state.status), Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " │ Tab focus  ↑↓ move  Enter apply  e/w tabs  i path  f fps  r refresh  q quit",
+            Style::default().dim(),
+        ),
     ]);
-
-    f.render_widget(Paragraph::new(line).block(Block::default().borders(Borders::ALL)), area);
+    let para = Paragraph::new(line).alignment(Alignment::Left).block(Block::default().borders(Borders::ALL));
+    f.render_widget(para, area);
 }
