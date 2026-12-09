@@ -43,8 +43,8 @@ jobs:
           useradd -m builder
           chown -R builder:builder .
           su builder -c "makepkg -f"
-          su builder -c "makepkg --printsrcinfo > .SRCINFO"
-          sha256sum blackwall-*.pkg.tar.zst PKGBUILD .SRCINFO > SHA256SUMS
+          su builder -c "makepkg --printsrcinfo > blackwall.SRCINFO"
+          sha256sum blackwall-*.pkg.tar.zst PKGBUILD blackwall.SRCINFO > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release
@@ -56,9 +56,9 @@ jobs:
           PKG_FILE=$(ls blackwall-*.pkg.tar.zst | head -n1)
           NOTES="Automated Arch Linux package build for **${TAG}**.\n\nInstall via:\n\`\`\`bash\nsudo pacman -U ${PKG_FILE}\n\`\`\`\n\nOr from a checkout: \`makepkg -si\`"
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD .SRCINFO --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD blackwall.SRCINFO --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD .SRCINFO \
+            gh release create "${TAG}" "${PKG_FILE}" SHA256SUMS PKGBUILD blackwall.SRCINFO \
               --repo "${GITHUB_REPOSITORY}" \
               --title "blackwall ${TAG}" \
               --notes "$(printf '%b' "${NOTES}")"
