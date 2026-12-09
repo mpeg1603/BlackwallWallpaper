@@ -35,11 +35,13 @@ jobs:
           chown -R builder:builder .
           su builder -c "makepkg -f"
           ls -lh blackwall-*.pkg.tar.zst
-          tar -tf blackwall-*.pkg.tar.zst | grep -q '^usr/bin/blackwall$'
+          # newer pacman also emits a *-debug split package; check the main one only
+          PKG_FILE=$(ls blackwall-[0-9]*.pkg.tar.zst | head -n1)
+          tar -tf "$PKG_FILE" | grep -q '^usr/bin/blackwall$'
 
       - name: Upload built Arch package artifact
         uses: actions/upload-artifact@v4
         with:
           name: blackwall-arch-pkg
-          path: blackwall-*.pkg.tar.zst
+          path: blackwall-[0-9]*.pkg.tar.zst
           retention-days: 14
