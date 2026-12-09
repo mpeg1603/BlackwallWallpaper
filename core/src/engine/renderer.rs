@@ -78,6 +78,55 @@ pub fn render_to_view(
     ctx.queue.submit(Some(encoder.finish()));
 }
 
+/// Benchmark one pipeline: `frames` renders at (width, height) with the GPU
+/// synchronized every frame, returning average ms/frame. The sync makes each
+/// measurement reflect true shader cost (no pipelining), which is exactly what
+/// a comparative bench wants; overhead is identical across effects.
+pub fn bench_pipeline(
+    ctx: &GpuContext,
+    ubo: &SharedUniformBuffer,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    frames: u32,
+    uniforms: &mut Uniforms,
+) -> f64 {
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let color = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench-target"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+
+    uniforms.resolution = [width as f32, height as f32];
+    uniforms.aspect = width as f32 / height as f32;
+
+    // Warmup: compile/pipeline state settled outside the measured region.
+    for i in 0..5 {
+        uniforms.time = i as f32 * 0.016;
+        ubo.write(ctx, uniforms);
+        render_to_view(ctx, pipeline, bind_group, &view);
+    }
+    let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+
+    let start = std::time::Instant::now();
+    for i in 0..frames {
+        uniforms.time = 5.0 + i as f32 * (1.0 / 60.0);
+        ubo.write(ctx, uniforms);
+        render_to_view(ctx, pipeline, bind_group, &view);
+        let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+    start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+}
+
 /// Render an effect offscreen and return raw BGRA pixels (straight readback).
 pub struct OffscreenRenderer;
 
@@ -109,7 +158,10 @@ impl OffscreenRenderer {
         });
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let bytes_per_row = width * 4;
+        // copy_*_to_buffer requires bytes_per_row aligned to 256 — pad each row.
+        let raw_row = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u32;
+        let bytes_per_row = raw_row.div_ceil(align) * align;
         let buf_size = u64::from(bytes_per_row) * u64::from(height);
         let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen-readback"),
@@ -181,7 +233,15 @@ impl OffscreenRenderer {
         let view = slice
             .get_mapped_range()
             .map_err(|e| EngineError(format!("mapped range: {e:?}")))?;
-        Ok(view.to_vec())
+        // Strip the per-row padding back off.
+        if bytes_per_row == raw_row {
+            return Ok(view.to_vec());
+        }
+        let mut out = Vec::with_capacity(raw_row as usize * height as usize);
+        for row in view.chunks(bytes_per_row as usize) {
+            out.extend_from_slice(&row[..raw_row as usize]);
+        }
+        Ok(out)
     }
 }
 

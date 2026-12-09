@@ -163,3 +163,16 @@ Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
 ⏳ Pending full ratatui-image integration + param sliders UI before production-ready
 ```
 
+
+## Phase 8 complete ✅ (a3a670b) — effects library: 4 → 11
+- blackwall v2 rework per Cyberpunk 2077 reference photos (thin red data strips, glitch rects, crawling tear band; NOT Control's white void) + 4 params
+- new: hyperspace, digitalrain, crtstatic, plasma, ocean, rainglass, galaxy — all export-QA'd visually with iteration fixes
+
+## Phase 9 complete ✅ — optimization pass + bench + release
+- `blackwall bench [--width N] [--height N] [--frames N] [effect...]`: GPU-synchronized per-frame timing (core::engine::bench_pipeline)
+  - 1920x1080: worst effect 0.29 ms/frame (aurora); all others < 0.15 ms → every effect fits 60/144 fps with 50-100x headroom on this NVIDIA card
+  - 2560x1080 ultrawide: worst 0.378 ms/frame — no optimization work needed; shaders stay allocation-free single-triangle draws
+- export row-alignment bug FIXED: staging buffer pads bytes_per_row to wgpu's 256-byte alignment and strips padding on readback → arbitrary --width/--height now work (no more multiple-of-64 requirement)
+
+## Release v0.1.0
+- tagged + pushed; GitHub release workflow builds the Arch package and attaches it for `pacman -U` installs

@@ -331,4 +331,7 @@ pub fn build_image_pipeline(
     Ok((pipeline, bind_layout))
 }
 
-pub use renderer::{OffscreenRenderer, SharedUniformBuffer};
+pub use renderer::{bench_pipeline, OffscreenRenderer, SharedUniformBuffer};
+
+/// Texture format used by the offscreen export/bench paths (universally supported).
+pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;

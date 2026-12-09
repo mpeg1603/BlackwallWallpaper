@@ -24,7 +24,8 @@ fn usage() -> ! {
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
          blackwall export <effect> [--width N] [--height N] [--times a,b,c] \
-             [--out DIR] [--pattern FMT] [--params v0,...,v7]\n\n\
+             [--out DIR] [--pattern FMT] [--params v0,...,v7]\n    \
+         blackwall bench [--width N] [--height N] [--frames N] [effect...]\n\n\
          NOTE: effect/img/query talk to the daemon — start it first:\n    \
          blackwall daemon &   (Hyprland: exec-once = blackwall daemon)\n\n\
          EXAMPLES:\n    \
@@ -62,6 +63,7 @@ fn main() {
         "run" => cmd_run(&mut args),
         "tui" => cmd_tui(&mut args),
         "export" => cmd_export(&mut args),
+        "bench" => cmd_bench(&mut args),
         other => {
             eprintln!("unknown command '{other}'");
             usage();
@@ -287,6 +289,75 @@ fn cmd_tui(args: &mut dyn Iterator<Item = String>) {
         eprintln!("tui failed: {e}");
         std::process::exit(1);
     }
+}
+
+/// `blackwall bench [--width N] [--height N] [--frames N] [effect...]` —
+/// synchronized per-frame GPU timing for every (or the listed) effects.
+fn cmd_bench(args: &mut dyn Iterator<Item = String>) {
+    let mut width = 1920u32;
+    let mut height = 1080u32;
+    let mut frames = 60u32;
+    let mut only: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--width" => width = arg_next(args),
+            "--height" => height = arg_next(args),
+            "--frames" => frames = arg_next(args),
+            other => only.push(other.to_string()),
+        }
+    }
+
+    let ctx = match blackwall_core::engine::GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("GPU init failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let ubo = blackwall_core::engine::SharedUniformBuffer::new(&ctx);
+    let format = blackwall_core::engine::OFFSCREEN_FORMAT;
+
+    println!(
+        "blackwall bench — {}x{}, {} frames/effect (GPU-synced, avg ms/frame)",
+        width, height, frames
+    );
+    println!("{:<14} {:>10} {:>10}", "EFFECT", "MS/FRAME", "~FPS CAP");
+
+    let mut worst = 0f64;
+    for effect in blackwall_core::effects::all() {
+        if !only.is_empty() && !only.iter().any(|o| o.eq_ignore_ascii_case(effect.id)) {
+            continue;
+        }
+        let mut uniforms = blackwall_core::engine::Uniforms::default();
+        blackwall_core::effects::seed_params(effect, &mut uniforms);
+
+        let (pipeline, layout) = match blackwall_core::engine::build_pipeline(&ctx, effect.id, effect.wgsl, format) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{:<14} FAILED: {e}", effect.id);
+                continue;
+            }
+        };
+        let bind_group = ubo.create_bind_group(&ctx, "bench-bg", &layout);
+
+        let ms = blackwall_core::engine::bench_pipeline(
+            &ctx, &ubo, &pipeline, &bind_group, width, height, frames.max(1), &mut uniforms,
+        );
+        worst = worst.max(ms);
+        println!(
+            "{:<14} {:>10.3} {:>10}",
+            effect.id,
+            ms,
+            if ms > 0.0 { format!("{}", (1000.0 / ms) as u32) } else { "∞".into() }
+        );
+    }
+    println!("\nworst case: {worst:.3} ms/frame ({:.0} fps headroom floor)", if worst > 0.0 { 1000.0 / worst } else { 9999.0 });
+}
+
+fn arg_next(args: &mut dyn Iterator<Item = String>) -> u32 {
+    args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())
 }
 
 fn cmd_export(args: &mut dyn Iterator<Item = String>) {
