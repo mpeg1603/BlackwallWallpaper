@@ -27,12 +27,22 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use crate::effects;
 use crate::engine::{renderer, EngineError, GpuContext, Uniforms};
 
+/// Per-image fit options sent with a wallpaper change. `None` fields fall back
+/// to the global config (`image_scaling` / `image_anchor`).
+#[derive(Debug, Clone, Default)]
+pub struct ImageFit {
+    /// Scaling mode override: cover | fit | stretch | tile.
+    pub scaling: Option<String>,
+    /// Anchor override: middle | top | bottom | left | right.
+    pub anchor: Option<String>,
+}
+
 /// Control messages the run loop accepts (sent by the daemon or the TUI).
 pub enum LiveCmd {
     /// Switch to another effect; its default params are re-seeded.
     Switch(String),
     /// Show an image wallpaper from a file path (png/jpg/gif/webp, static or animated).
-    SetImage(String),
+    SetImage(SetImageData),
     /// Override uniform param slots from index 0 (max 8).
     SetParams(Vec<f32>),
     /// Change the software FPS cap (0 = vsync only).
@@ -42,12 +52,26 @@ pub enum LiveCmd {
     Stop,
 }
 
+/// An image wallpaper request: file + optional per-assignment fit overrides.
+#[derive(Debug, Clone)]
+pub struct SetImageData {
+    pub path: String,
+    pub fit: ImageFit,
+}
+
+impl SetImageData {
+    /// Convenience for callers without fit preferences (slideshow ticks etc.).
+    pub fn plain(path: impl Into<String>) -> Self {
+        SetImageData { path: path.into(), fit: ImageFit::default() }
+    }
+}
+
 /// What content a run starts with.
 pub enum StartContent {
     /// Procedural effect by id (+ optional param overrides in RunConfig).
     Effect(String),
-    /// Image wallpaper file path (png/jpg/jpeg/gif/webp; gif/animated webp supported).
-    Image(String),
+    /// Image wallpaper (png/jpg/jpeg/gif/webp; gif/animated webp supported).
+    Image(SetImageData),
 }
 
 /// How to start a live run.
@@ -576,6 +600,18 @@ struct ImageContent {
     /// Animation clock base (uniforms.time seconds at load).
     load_time: f32,
     scaling: crate::images::Scaling,
+    anchor: crate::images::Anchor,
+}
+
+/// Resolve fit overrides against the global config (None fields = config).
+fn resolve_fit(fit: &ImageFit) -> (crate::images::Scaling, crate::images::Anchor) {
+    let cfg = crate::config::Config::load();
+    let scaling = match &fit.scaling {
+        Some(s) => crate::images::Scaling::from_name(s),
+        None => crate::images::Scaling::from_name(&cfg.image_scaling),
+    };
+    let anchor_cfg = fit.anchor.as_deref().unwrap_or(cfg.image_anchor.as_str());
+    (scaling, crate::images::Anchor::from_name(anchor_cfg))
 }
 
 /// Decode + upload an image wallpaper and build its pipeline/bind group.
@@ -583,10 +619,10 @@ fn load_image_content(
     ctx: &GpuContext,
     ubo: &renderer::SharedUniformBuffer,
     format: wgpu::TextureFormat,
-    path_str: &str,
+    req: &SetImageData,
     now_t: f32,
 ) -> Result<ImageContent, EngineError> {
-    let path = crate::config::expand_tilde(path_str);
+    let path = crate::config::expand_tilde(&req.path);
     let t0 = Instant::now();
     let frames = crate::images::decode(&path)?;
     let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -611,19 +647,31 @@ fn load_image_content(
         ],
     });
 
-    let scaling = crate::images::Scaling::from_name(&crate::config::Config::load().image_scaling);
+    let (scaling, anchor) = resolve_fit(&req.fit);
     eprintln!(
-        "[blackwall] image '{}': {}x{} x{} frame(s){} decoded in {:.0}ms (scaling={:?})",
-        path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string()),
+        "[blackwall] image '{}': {}x{} x{} frame(s){} decoded in {:.0}ms (scaling={} anchor={})",
+        path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
         frames.width,
         frames.height,
         frames.frame_count,
         if img.total_s > 0.0 { format!(", {:.1}s loop", img.total_s) } else { String::new() },
         decode_ms,
-        scaling,
+        match scaling {
+            crate::images::Scaling::Cover => "cover",
+            crate::images::Scaling::Fit => "fit",
+            crate::images::Scaling::Stretch => "stretch",
+            crate::images::Scaling::Tile => "tile",
+        },
+        match anchor {
+            crate::images::Anchor::Middle => "middle",
+            crate::images::Anchor::Top => "top",
+            crate::images::Anchor::Bottom => "bottom",
+            crate::images::Anchor::Left => "left",
+            crate::images::Anchor::Right => "right",
+        },
     );
 
-    Ok(ImageContent { img, pipeline, bind_group, load_time: now_t, scaling })
+    Ok(ImageContent { img, pipeline, bind_group, load_time: now_t, scaling, anchor })
 }
 
 /// Run the live wallpaper loop on a fresh layer-shell surface.
@@ -697,8 +745,8 @@ pub fn run(
             }
             Content::Effect(build_run_state(ctx, &ubo, format, effect)?)
         }
-        StartContent::Image(path) => {
-            Content::Image(load_image_content(ctx, &ubo, format, path, 0.0)?)
+        StartContent::Image(req) => {
+            Content::Image(load_image_content(ctx, &ubo, format, req, 0.0)?)
         }
     };
 
@@ -733,8 +781,8 @@ pub fn run(
                     eprintln!("[blackwall] unknown effect '{id}' (ignored)");
                 }
             }
-            Ok(LiveCmd::SetImage(path)) => {
-                match load_image_content(ctx, &ubo, format, &path, uniforms.time) {
+            Ok(LiveCmd::SetImage(req)) => {
+                match load_image_content(ctx, &ubo, format, &req, uniforms.time) {
                     Ok(ic) => content = Content::Image(ic),
                     Err(e) => eprintln!("[blackwall] image load failed ({e}) — keeping current"),
                 }
@@ -798,14 +846,17 @@ pub fn run(
         uniforms.aspect = w as f32 / h as f32;
 
         // Image mode drives its own param slots: p0.y = src aspect, p0.z = scaling,
-        // p1.x (= params[4]) = current array layer (frame index).
+        // p0.w = anchor, p1.x (= params[4]) = current array layer (frame index),
+        // p1.y/z (= params[5]/[6]) = uploaded texel dims for tile mode.
         if let Content::Image(im) = &content {
             let idx = im.img.frame_at(uniforms.time as f64 - im.load_time as f64);
             uniforms.params[0] = 0.0; // p0.x unused in image mode
             uniforms.params[1] = im.img.src_aspect;
             uniforms.params[2] = im.scaling.as_slot();
-            uniforms.params[3] = 0.0;
+            uniforms.params[3] = im.anchor.as_slot();
             uniforms.params[4] = idx as f32;
+            uniforms.params[5] = im.img.width as f32;
+            uniforms.params[6] = im.img.height as f32;
         }
 
         ubo.write(ctx, &uniforms); // upload to GPU — easy to forget!

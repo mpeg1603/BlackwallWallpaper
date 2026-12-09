@@ -105,6 +105,8 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
     let mut params: Option<Vec<f32>> = None;
     let mut fps: Option<u32> = None;
     let mut interval_secs: u64 = blackwall_core::config::Assignment::DEFAULT_SLIDESHOW_SECS;
+    let mut scaling: Option<String> = None;
+    let mut anchor: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -120,6 +122,10 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
             }
             "--fps" => fps = args.next().and_then(|v| v.parse().ok()),
             "--interval" => interval_secs = parse_interval(&args.next().unwrap_or_else(|| usage())),
+            "--scaling" => scaling = Some(validate_fit("--scaling", &args.next().unwrap_or_else(|| usage()),
+                &blackwall_core::images::Scaling::NAMES)),
+            "--anchor" => anchor = Some(validate_fit("--anchor", &args.next().unwrap_or_else(|| usage()),
+                &blackwall_core::images::Anchor::NAMES)),
             other => { eprintln!("unknown option '{other}'"); usage(); }
         }
     }
@@ -133,6 +139,10 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
                 eprintln!("--params/--fps apply to effects only");
                 std::process::exit(2);
             }
+            if (scaling.is_some() || anchor.is_some()) && blackwall_core::config::expand_tilde(&value).is_dir() {
+                eprintln!("--scaling/--anchor apply to single-image wallpapers, not folders");
+                std::process::exit(2);
+            }
             let p = blackwall_core::config::expand_tilde(&value);
             if p.is_dir() {
                 // Folder => slideshow assignment; the daemon owns rotation.
@@ -142,7 +152,12 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
                     "interval_secs": interval_secs,
                 })
             } else if p.is_file() {
-                serde_json::json!({ "kind": "image", "path": p.display().to_string() })
+                serde_json::json!({
+                    "kind": "image",
+                    "path": p.display().to_string(),
+                    "scaling": scaling,
+                    "anchor": anchor,
+                })
             } else {
                 eprintln!("not found: {}", p.display());
                 std::process::exit(1);
@@ -166,6 +181,17 @@ fn cmd_set(args: &mut dyn Iterator<Item = String>, kind: &str) {
             std::process::exit(1);
         }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+    }
+}
+
+/// Validate a --scaling/--anchor value against the known names (fail fast, friendly).
+fn validate_fit(flag: &str, val: &str, allowed: &[&'static str]) -> String {
+    let v = val.trim().to_ascii_lowercase();
+    if allowed.contains(&v.as_str()) {
+        v
+    } else {
+        eprintln!("invalid {flag} '{val}' (expected one of: {})", allowed.join(", "));
+        std::process::exit(2);
     }
 }
 
@@ -401,6 +427,8 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
     let mut pattern = "{i}_t{t}.png".to_string();
     let mut param_ovr = [0f32; 8];
     let mut has_override = false;
+    let mut scaling = blackwall_core::images::Scaling::Cover;
+    let mut anchor = blackwall_core::images::Anchor::Middle;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -421,6 +449,13 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
             }
             "--out" => out_dir = args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
             "--pattern" => pattern = args.next().unwrap_or_else(|| usage()),
+            // Image-mode fit options (ignored when exporting an effect).
+            "--scaling" => scaling = blackwall_core::images::Scaling::from_name(
+                &validate_fit("--scaling", &args.next().unwrap_or_else(|| usage()),
+                    &blackwall_core::images::Scaling::NAMES)),
+            "--anchor" => anchor = blackwall_core::images::Anchor::from_name(
+                &validate_fit("--anchor", &args.next().unwrap_or_else(|| usage()),
+                    &blackwall_core::images::Anchor::NAMES)),
             // Per-effect param overrides: "--params 0.8,1.2,..." maps to params[0..].
             "--params" => {
                 if let Some(spec) = args.next() {
@@ -457,6 +492,8 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
         out_dir,
         pattern,
         params: if has_override { &param_ovr } else { &[] },
+        scaling,
+        anchor,
     };
 
     match blackwall_core::sinks::offscreen::run(&job) {

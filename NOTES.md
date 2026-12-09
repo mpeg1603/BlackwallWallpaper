@@ -204,3 +204,17 @@ Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
 - naga gotchas logged the hard way: no ternaries, no `let _`, `atan2` not 2-arg atan,
   no `mod()`, reserved words (active/gen), and one degenerate point-to-segment projection
   that silently compiled to nothing — synapse wires use disc-union sampling instead
+
+## v0.4.0 phase 1+2 — orientation fix + fitment options
+- images rendered UPSIDE DOWN everywhere: BLIT_WGSL flipped uv.y although wgpu
+  framebuffer and uploaded texel row 0 are both top-left origin; effects masked it
+  (per-shader y handling), the first asymmetric photo on HDMI exposed it
+- 'blackwall export <image.png>' renders images headlessly through the production
+  blit pipeline (orientation/fit QA without windows or grim)
+- scaling modes: cover | fit | stretch | tile (tile = native-pixel repeat, Repeat
+  sampler + sub-texel epsilon clamp so screen edges don't bleed across the wrap)
+- anchor axis middle|top|bottom|left|right: picks the visible slice in cover mode,
+  positions letterboxed image in fit mode; irrelevant anchors center as before
+- per-wallpaper fit persisted as state suffix `image:<path>|<scaling>[:<anchor>]`
+  (rsplit-parsed; literal '|' in paths stays path data); CLI --scaling/--anchor,
+  TUI path input accepts "<path> scaling[:anchor]"; global config image_anchor added

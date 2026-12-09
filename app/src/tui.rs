@@ -293,14 +293,40 @@ pub fn run(_initial_effect: &str) -> Result<(), String> {
                 KeyCode::Enter => {
                     let p = std::mem::take(&mut state.path_input).trim().to_string();
                     if !p.is_empty() {
+                        // Optional trailing fit spec: "<path> scaling[:anchor]"
+                        // e.g. "~/Pictures/w.png fit:top". Paths with spaces are
+                        // not supported here (use the CLI for those).
+                        let mut parts = p.splitn(2, char::is_whitespace);
+                        let path_tok = parts.next().unwrap_or("").to_string();
+                        let fit_tok = parts.next().map(str::trim).filter(|t| !t.is_empty());
+                        let (scaling, anchor) = match fit_tok {
+                            Some(spec) => {
+                                let (sc, an) = spec.split_once(':').unwrap_or((spec, ""));
+                                if !blackwall_core::images::Scaling::NAMES.contains(&sc.to_ascii_lowercase().as_str()) {
+                                    state.status = format!("unknown scaling '{sc}'");
+                                    state.sel = BrowseSel::Effect(0);
+                                    continue;
+                                }
+                                let an_norm = an.to_ascii_lowercase();
+                                if !an.is_empty() && !blackwall_core::images::Anchor::NAMES.contains(&an_norm.as_str()) {
+                                    state.status = format!("unknown anchor '{an}'");
+                                    state.sel = BrowseSel::Effect(0);
+                                    continue;
+                                }
+                                (Some(sc.to_ascii_lowercase()), if an.is_empty() { None } else { Some(an_norm) })
+                            }
+                            None => (None, None),
+                        };
                         // Expand ~ and validate before bothering the daemon.
-                        let expanded = blackwall_core::config::expand_tilde(&p);
+                        let expanded = blackwall_core::config::expand_tilde(&path_tok);
                         if expanded.is_file() {
                             apply(
                                 &mut state,
                                 &format!(
-                                    "{{\"kind\":\"image\",\"path\":{}}}",
-                                    serde_json::Value::String(expanded.display().to_string())
+                                    "{{\"kind\":\"image\",\"path\":{},\"scaling\":{},\"anchor\":{}}}",
+                                    serde_json::Value::String(expanded.display().to_string()),
+                                    match &scaling { Some(v) => serde_json::json!(v), None => serde_json::Value::Null },
+                                    match &anchor { Some(v) => serde_json::json!(v), None => serde_json::Value::Null },
                                 ),
                             );
                         } else if expanded.is_dir() {
@@ -615,7 +641,10 @@ fn render_image_details(f: &mut Frame, area: Rect, state: &mut AppState) {
     // Path input prompt.
     if state.sel == BrowseSel::PathInput {
         let para = Paragraph::new(vec![
-            Line::from(Span::styled("Wallpaper path (Enter to apply, Esc to cancel):", Style::default().dim())),
+            Line::from(Span::styled(
+                "Wallpaper path or folder — optional fit: <path> scaling[:anchor]  (Enter applies, Esc cancels)",
+                Style::default().dim(),
+            )),
             Line::from(""),
             Line::from(format!("{}▏", state.path_input)),
         ])

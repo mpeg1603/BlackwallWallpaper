@@ -237,20 +237,56 @@ fn debug_dump_frames() {
     }
 }
 
-/// Scaling modes selectable per assignment (config `image_scaling`).
+/// Scaling modes selectable per assignment (CLI/config `image_scaling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scaling {
     Cover = 0,
     Fit = 1,
     Stretch = 2,
+    /// Repeat the image at its native pixel size across the screen.
+    Tile = 3,
 }
 
 impl Scaling {
+    pub const NAMES: [&'static str; 4] = ["cover", "fit", "stretch", "tile"];
+
+    /// Parse a mode name; unknown input falls back to Cover (config-safe).
     pub fn from_name(s: &str) -> Scaling {
         match s.to_ascii_lowercase().as_str() {
             "fit" => Scaling::Fit,
             "stretch" => Scaling::Stretch,
+            "tile" => Scaling::Tile,
             _ => Scaling::Cover,
+        }
+    }
+    pub fn as_slot(&self) -> f32 {
+        *self as u32 as f32
+    }
+}
+
+/// Which part of the image stays visible / where it sits: applies to cover
+/// (crop window into a larger image) and fit (position between letterbox bars).
+/// Irrelevant anchors for a given aspect relationship are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    Middle = 0,
+    Top = 1,
+    Bottom = 2,
+    Left = 3,
+    Right = 4,
+}
+
+impl Anchor {
+    pub const NAMES: [&'static str; 5] = ["middle", "top", "bottom", "left", "right"];
+
+    /// Parse an anchor name; unknown input falls back to Middle.
+    pub fn from_name(s: &str) -> Anchor {
+        match s.to_ascii_lowercase().as_str() {
+            "top" => Anchor::Top,
+            "bottom" => Anchor::Bottom,
+            "left" => Anchor::Left,
+            "right" => Anchor::Right,
+            _ => Anchor::Middle,
         }
     }
     pub fn as_slot(&self) -> f32 {
@@ -266,6 +302,10 @@ pub struct GpuImage {
     pub sampler: wgpu::Sampler,
     /// Source aspect ratio (width / height).
     pub src_aspect: f32,
+    /// Uploaded pixel dimensions (after any GPU-limit downscale) — the tile
+    /// mode displays each repetition at exactly this size.
+    pub width: u32,
+    pub height: u32,
     pub frame_count: usize,
     /// Array layer count = number of frames.
     pub depth: u32,
@@ -372,8 +412,10 @@ impl GpuImage {
         });
         let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wallpaper-image-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            // Repeat lets tile mode wrap seamlessly; the blit shader epsilon-
+            // clamps non-tile sampling so no wrap bleed reaches screen edges.
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -395,6 +437,8 @@ impl GpuImage {
             view,
             sampler,
             src_aspect: w as f32 / h as f32,
+            width: w,
+            height: h,
             frame_count: frames.frame_count,
             depth: n, // number of slices = frames.frame_count (already set to 1 for stills)
             timeline,
@@ -416,8 +460,10 @@ impl GpuImage {
 }
 
 /// Fragment shader for image blitting: samples the frame stack with cover /
-/// fit / stretch scaling. Uniform slots (image-mode meanings):
-///   p0.x = current frame index, p0.y = source aspect, p0.z = scaling mode.
+/// fit / stretch / tile scaling plus an anchor window. Uniform slots (image-
+/// mode meanings): p0.y = source aspect, p0.z = scaling mode, p0.w = anchor,
+/// p1.x = current frame index (raw), p1.y/p1.z = uploaded texel dimensions
+/// (tile mode only).
 pub const BLIT_WGSL: &str = r#"
 struct Uniforms {
     time: f32,
@@ -433,6 +479,15 @@ struct Uniforms {
 @group(0) @binding(1) var img_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var img_smp: sampler;
 
+// Offset of a sub-window within [0,1] for an anchor code: `start_code` pins to
+// 0, `end_code` pins to (1 - f), anything else centers the window. Used both
+// for cover crop windows (f < 1) and fit letterbox placement.
+fn win_off(anchor: i32, f: f32, start_code: i32, end_code: i32) -> f32 {
+    if (anchor == start_code) { return 0.0; }
+    if (anchor == end_code) { return 1.0 - f; }
+    return (1.0 - f) * 0.5; // middle / anchor not applicable to this axis
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // wgpu framebuffer + uploaded texel row 0 are both top-left origin, so the
@@ -442,27 +497,49 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let src_a = max(u.p0.y, 1e-4);
     let dst_a = max(u.aspect, 1e-4);
     let mode = i32(u.p0.z);
+    let anchor = i32(u.p0.w); // 0 middle, 1 top, 2 bottom, 3 left, 4 right
 
-    if (mode == 0) {
-        // Cover: fill the screen, cropping the overflow axis around center.
-        // Screen wider than image -> crop top/bottom (compress uv.y sampling).
-        if (dst_a > src_a) {
-            uv.y = (uv.y - 0.5) * (src_a / dst_a) + 0.5;
-        } else {
-            uv.x = (uv.x - 0.5) * (dst_a / src_a) + 0.5;
+    if (mode == 3) {
+        // Tile: each repetition shown at the image's native pixel size; the
+        // Repeat sampler wraps seamlessly across tile borders.
+        let tw = max(u.p1.y, 1.0);
+        let th = max(u.p1.z, 1.0);
+        uv = vec2<f32>(frag.x / tw, frag.y / th);
+    } else {
+        if (mode == 0) {
+            // Cover: fill the screen; anchor picks which slice stays visible.
+            if (dst_a > src_a) {
+                // Screen relatively wider -> crop top/bottom, keep full width.
+                let f = src_a / dst_a; // visible row fraction (< 1)
+                uv.y = win_off(anchor, f, 1, 2) + uv.y * f;
+            } else {
+                // Screen relatively narrower -> crop left/right.
+                let f = dst_a / src_a; // visible column fraction (< 1)
+                uv.x = win_off(anchor, f, 3, 4) + uv.x * f;
+            }
+        } else if (mode == 1) {
+            // Fit: whole image visible; the surplus screen axis becomes black
+            // bars. Expanded mapping e*(u - off): off places the image band,
+            // out-of-range samples turn black below.
+            if (dst_a > src_a) {
+                // Bars left/right; anchors left|right apply, else centered.
+                let e = dst_a / src_a; // expansion factor (> 1)
+                uv.x = e * (uv.x - win_off(anchor, 1.0 / e, 3, 4));
+            } else {
+                // Bars top/bottom; anchors top|bottom apply, else centered.
+                let e = src_a / dst_a; // expansion factor (> 1)
+                uv.y = e * (uv.y - win_off(anchor, 1.0 / e, 1, 2));
+            }
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
         }
-    } else if (mode == 1) {
-        // Fit: whole image visible, letterbox the surplus screen axis in black.
-        if (dst_a > src_a) {
-            uv.x = (uv.x - 0.5) * (dst_a / src_a) + 0.5;
-        } else {
-            uv.y = (uv.y - 0.5) * (src_a / dst_a) + 0.5;
-        }
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        }
+        // mode == 2: stretch — identity mapping.
+
+        // The Repeat sampler would blend across the wrap at exactly uv == 1;
+        // nudge inward by a sub-texel (invisible) so screen edges stay clean.
+        uv = min(uv, vec2<f32>(1.0 - 1e-5));
     }
-    // mode == 2: stretch — use uv as-is.
 
     // Frame index arrives in p1.x (raw layer index), clamped to the uploaded range.
     let layer = i32(clamp(u.p1.x, 0.0, f32(textureNumLayers(img_tex)) - 1.0));

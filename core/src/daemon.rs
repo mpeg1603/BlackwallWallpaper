@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Assignment, Config, StateMap};
 use crate::engine::{EngineError, GpuContext};
-use crate::sinks::wayland::{LiveCmd, RunConfig, StartContent};
+use crate::sinks::wayland::{ImageFit, LiveCmd, RunConfig, SetImageData, StartContent};
 
 type WorkerMap = HashMap<String, Sender<LiveCmd>>;
 
@@ -108,7 +108,7 @@ fn spawn_slideshow(
             idx = (idx + 1) % files.len();
             let path = &files[idx];
             eprintln!("[blackwall] slideshow '{name}' -> {}", path.display());
-            if tx.send(LiveCmd::SetImage(path.display().to_string())).is_err() {
+            if tx.send(LiveCmd::SetImage(SetImageData::plain(path.display().to_string()))).is_err() {
                 return; // worker gone
             }
         }
@@ -182,10 +182,17 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
                     (StartContent::Effect(id.clone()), params.clone().unwrap_or_default(), format!("effect:{id}"))
                 }
             }
-            Assignment::Image { path } => (
-                StartContent::Image(path.display().to_string()),
+            Assignment::Image { path, scaling, anchor } => (
+                StartContent::Image(SetImageData {
+                    path: path.display().to_string(),
+                    fit: ImageFit { scaling: scaling.clone(), anchor: anchor.clone() },
+                }),
                 vec![],
-                format!("image:{}", path.display()),
+                format!("image:{}{}", path.display(), match (scaling, anchor) {
+                    (Some(sc), Some(an)) => format!("|{sc}:{an}"),
+                    (Some(sc), None) => format!("|{sc}"),
+                    _ => String::new(),
+                }),
             ),
             Assignment::Folder { dir, interval_secs } => {
                 let files = scan_images(dir);
@@ -204,7 +211,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
                     let start = epoch_idx(files.len());
                     folder_boot = Some((dir.clone(), *interval_secs, start));
                     (
-                        StartContent::Image(files[start].display().to_string()),
+                        StartContent::Image(SetImageData::plain(files[start].display().to_string())),
                         vec![],
                         format!("slideshow:{} ({} images)", dir.display(), files.len()),
                     )
@@ -391,9 +398,12 @@ fn dispatch(
                             applied.push(name.clone());
                         }
                     }
-                    Assignment::Image { path } => {
+                    Assignment::Image { path, scaling, anchor } => {
                         if let Some(tx) = workers.get(name) {
-                            let _ = tx.send(LiveCmd::SetImage(path.display().to_string()));
+                            let _ = tx.send(LiveCmd::SetImage(SetImageData {
+                                path: path.display().to_string(),
+                                fit: ImageFit { scaling: scaling.clone(), anchor: anchor.clone() },
+                            }));
                             applied.push(name.clone());
                         }
                     }
@@ -401,7 +411,9 @@ fn dispatch(
                         if let Some(tx) = workers.get(name) {
                             // Show a starting image immediately (epoch-seeded for variety).
                             let start = epoch_idx(folder_files.len());
-                            let _ = tx.send(LiveCmd::SetImage(folder_files[start].display().to_string()));
+                            let _ = tx.send(LiveCmd::SetImage(SetImageData::plain(
+                                folder_files[start].display().to_string(),
+                            )));
                             // Rotation continues from there on its own thread.
                             let slide_gen = {
                                 let g = slide_clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -455,7 +467,12 @@ fn dispatch(
 fn assignment_to_json(a: &Assignment) -> Value {
     match a {
         Assignment::Effect { id, params } => json!({"kind": "effect", "id": id, "params": params}),
-        Assignment::Image { path } => json!({"kind": "image", "path": path.display().to_string()}),
+        Assignment::Image { path, scaling, anchor } => json!({
+            "kind": "image",
+            "path": path.display().to_string(),
+            "scaling": scaling,
+            "anchor": anchor,
+        }),
         Assignment::Folder { dir, interval_secs } => json!({
             "kind": "folder",
             "dir": dir.display().to_string(),
@@ -474,7 +491,11 @@ fn json_to_assignment(v: Option<&Value>) -> Option<Assignment> {
             });
             Some(Assignment::Effect { id, params })
         }
-        "image" => Some(Assignment::Image { path: config::expand_tilde(v.get("path")?.as_str()?) }),
+        "image" => Some(Assignment::Image {
+            path: config::expand_tilde(v.get("path")?.as_str()?),
+            scaling: v.get("scaling").and_then(Value::as_str).map(str::to_string),
+            anchor: v.get("anchor").and_then(Value::as_str).map(str::to_string),
+        }),
         "folder" => Some(Assignment::Folder {
             dir: config::expand_tilde(v.get("dir")?.as_str()?),
             interval_secs: v.get("interval_secs").and_then(Value::as_u64)

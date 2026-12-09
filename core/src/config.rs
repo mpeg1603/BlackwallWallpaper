@@ -12,7 +12,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Assignment {
     Effect { id: String, params: Option<Vec<f32>> },
-    Image { path: PathBuf },
+    /// Fit overrides (`None` = global config default); encoded into the state
+    /// line as `image:<path>|<scaling>[:<anchor>]`.
+    Image { path: PathBuf, scaling: Option<String>, anchor: Option<String> },
     /// Slideshow: cycle images found in `dir` (stable hash-shuffled order),
     /// advancing every `interval_secs`. The daemon owns the rotation timer.
     Folder { dir: PathBuf, interval_secs: u64 },
@@ -38,8 +40,10 @@ pub struct Config {
     pub fps: u32,
     /// Effect shown on outputs with no persisted state yet.
     pub default_effect: String,
-    /// Image wallpaper scaling: "cover" (crop to fill), "fit" (letterbox) or "stretch".
+    /// Image wallpaper scaling: cover | fit | stretch | tile.
     pub image_scaling: String,
+    /// Anchor for cover crops / fit letterboxing: middle | top | bottom | left | right.
+    pub image_anchor: String,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
             fps: 0,
             default_effect: "aurora".into(),
             image_scaling: "cover".into(),
+            image_anchor: "middle".into(),
         }
     }
 }
@@ -120,7 +125,15 @@ fn parse_assign(s: &str) -> Option<Assignment> {
         return Some(Assignment::Effect { id, params });
     }
     if let Some(rest) = s.strip_prefix("image:") {
-        return Some(Assignment::Image { path: PathBuf::from(rest) });
+        // image:<path>[|<scaling>[:<anchor>]] — rsplit so paths containing '|' survive.
+        let (path, scaling, anchor) = match rest.rsplit_once('|') {
+            Some((p, tail)) => match parse_fit_suffix(tail) {
+                Some((sc, an)) => (p, Some(sc), an),
+                None => (rest, None, None), // '|' inside a path, no fit suffix
+            },
+            None => (rest, None, None),
+        };
+        return Some(Assignment::Image { path: PathBuf::from(path), scaling, anchor });
     }
     if let Some(rest) = s.strip_prefix("folder:") {
         // folder:<path>|<secs> — rsplit so directories containing '|' survive.
@@ -136,6 +149,23 @@ fn parse_assign(s: &str) -> Option<Assignment> {
         };
     }
     None
+}
+
+/// Parse a `scaling[:anchor]` state suffix; only known names are accepted so a
+/// literal '|' inside a path never gets misread as fit data.
+fn parse_fit_suffix(tail: &str) -> Option<(String, Option<String>)> {
+    let (sc, an) = match tail.split_once(':') {
+        Some((a, b)) => (a, Some(b)),
+        None => (tail, None),
+    };
+    if !crate::images::Scaling::NAMES.contains(&sc) {
+        return None;
+    }
+    match an {
+        Some(a) if crate::images::Anchor::NAMES.contains(&a) => Some((sc.to_string(), Some(a.to_string()))),
+        Some(_) => None, // unknown anchor word: not fit data after all
+        None => Some((sc.to_string(), None)),
+    }
 }
 
 fn parse_params(s: &str) -> Option<Vec<f32>> {
@@ -154,7 +184,16 @@ fn assignment_to_str(a: &Assignment) -> String {
             }
             _ => format!("effect:{id}"),
         },
-        Assignment::Image { path } => format!("image:{}", path.display()),
+        Assignment::Image { path, scaling, anchor } => {
+            let mut out = format!("image:{}", path.display());
+            if let Some(sc) = scaling {
+                match anchor {
+                    Some(an) => out.push_str(&format!("|{}:{}", sc, an)),
+                    None => out.push_str(&format!("|{}", sc)),
+                }
+            }
+            out
+        }
         Assignment::Folder { dir, interval_secs } => {
             format!("folder:{}|{}", dir.display(), interval_secs)
         }
@@ -182,6 +221,7 @@ impl Config {
                     }
                     "default_effect" if !v.is_empty() => cfg.default_effect = v.to_string(),
                     "image_scaling" if !v.is_empty() => cfg.image_scaling = v.to_string(),
+                    "image_anchor" if !v.is_empty() => cfg.image_anchor = v.to_string(),
                     _ => {}
                 }
             }
@@ -200,7 +240,8 @@ impl Config {
         text.push_str(&format!("wallpapers_dir = \"{}\"\n", Config::default().wallpapers_dir.display()));
         text.push_str("fps = 0 # software cap; 0 = compositor vsync\n");
         text.push_str("default_effect = \"aurora\" # shown on outputs without saved state\n");
-        text.push_str("image_scaling = \"cover\" # cover | fit | stretch\n");
+        text.push_str("image_scaling = \"cover\" # cover | fit | stretch | tile\n");
+        text.push_str("image_anchor = \"middle\" # middle | top | bottom | left | right (cover crop / fit bars)\n");
         std::fs::create_dir_all(blackwall_dir())?;
         std::fs::write(path, text)
     }
@@ -261,8 +302,22 @@ mod tests {
         let s = assignment_to_str(&a);
         assert_eq!(parse_assign(&s), Some(a));
 
-        let b = Assignment::Image { path: "/x/y.png".into() };
+        let b = Assignment::Image { path: "/x/y.png".into(), scaling: None, anchor: None };
         assert_eq!(parse_assign(&assignment_to_str(&b)), Some(b));
+
+        // Fit overrides survive the roundtrip, in both encodings.
+        let c1 = Assignment::Image {
+            path: "/x/tall photo.png".into(),
+            scaling: Some("fit".into()),
+            anchor: Some("top".into()),
+        };
+        assert_eq!(parse_assign(&assignment_to_str(&c1)), Some(c1));
+        let c2 = Assignment::Image { path: "/x/y.png".into(), scaling: Some("tile".into()), anchor: None };
+        assert_eq!(parse_assign(&assignment_to_str(&c2)), Some(c2));
+
+        // A literal '|' in a path with no valid fit suffix stays part of the path.
+        let d = parse_assign("image:/x/a|b.png");
+        assert_eq!(d, Some(Assignment::Image { path: "/x/a|b.png".into(), scaling: None, anchor: None }));
 
         let c = Assignment::Folder { dir: "/pics/wallpapers".into(), interval_secs: 900 };
         assert_eq!(parse_assign(&assignment_to_str(&c)), Some(c));

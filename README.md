@@ -17,7 +17,9 @@ presentation as a background layer (wallpapers stay *under* everything).
 - **Image wallpapers** — PNG / JPEG / GIF / animated WebP (including huge
   photos — uploaded as 2D-array textures with automatic downscaling), decoded
   once into GPU memory; animations are timed per-frame with zero CPU redraws.
-  Scaling modes: `cover`, `fit`, `stretch`.
+  Scaling modes `cover` / `fit` / `stretch` / `tile`, each cover/fit placement
+  steerable with an anchor (top/bottom/middle/left/right) — set globally in
+  config, per wallpaper via CLI/TUI, and persisted with the assignment.
 - **Folder slideshows** — point any output at a directory and it rotates
   through the images in stable shuffled order (`--interval 30m`), picking up
   added/removed files live; survives daemon restarts via persisted state.
@@ -86,7 +88,7 @@ Your last setup is saved automatically and restored when the daemon starts.
 | `blackwall outputs` | List compositor outputs |
 | `blackwall daemon [--no-pause]` | Start the wallpaper daemon (run once, e.g. via exec-once) |
 | `blackwall effect <id> [--output NAME] [--params v0,...] [--fps N]` | Apply a procedural effect |
-| `blackwall img <path\|folder> [--output NAME] [--interval 30m]` | Apply an image/GIF/WebP wallpaper, or a folder slideshow |
+| `blackwall img <path\|folder> [--output NAME] [--interval 30m] [--scaling cover\|fit\|stretch\|tile] [--anchor middle\|top\|bottom\|left\|right]` | Apply an image/GIF/WebP wallpaper (with fit options), or a folder slideshow |
 | `blackwall query [--json]` | Show current per-output assignments |
 | `blackwall run <effect> ...` | One-off render without the daemon (preview/testing) |
 | `blackwall tui [effect]` | Interactive control panel talking to the daemon |
@@ -111,7 +113,8 @@ q / Esc    quit
 wallpapers_dir = "~/Pictures/wallpapers"  # scanned by the TUI image browser
 fps = 0                                    # 0 = compositor vsync; or a cap like 60
 default_effect = "aurora"                  # used when no state exists yet
-image_scaling = "cover"                    # cover | fit | stretch
+image_scaling = "cover"                    # cover | fit | stretch | tile
+image_anchor = "middle"                   # middle | top | bottom | left | right — which slice cover keeps / where fit puts the image
 ```
 
 `~/.config/blackwall/state.toml` is written by the daemon — don't edit it while

@@ -29,6 +29,9 @@ pub struct ExportJob<'a> {
     /// Per-effect parameter overrides (uniform `params` slots). Empty slice =
     /// the effect's declared defaults are seeded instead.
     pub params: &'a [f32],
+    /// Image-mode fit options (ignored for effects): scaling + anchor window.
+    pub scaling: crate::images::Scaling,
+    pub anchor: crate::images::Anchor,
 }
 
 /// Run an export job end-to-end. Returns the list of written PNG paths.
@@ -97,13 +100,14 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
             }
         }
         if let Some(img) = &img_ref {
-            // Same param slots as the live wayland render loop:
-            // p0.y = src aspect, p0.z = scaling (cover for now), p1.x = layer.
+            // Same param slots as the live wayland render loop (wayland.rs).
             u.params[0] = 0.0;
             u.params[1] = img.src_aspect;
-            u.params[2] = crate::images::Scaling::Cover.as_slot();
-            u.params[3] = 0.0;
+            u.params[2] = job.scaling.as_slot();
+            u.params[3] = job.anchor.as_slot();
             u.params[4] = img.frame_at(*t as f64) as f32;
+            u.params[5] = img.width as f32;
+            u.params[6] = img.height as f32;
         }
         ubo.write(&ctx, &u);
 
@@ -140,5 +144,7 @@ pub fn quick_preview(effect_id: &str, out_dir: impl AsRef<Path>) -> Result<Vec<P
         out_dir: out_dir.as_ref().to_path_buf(),
         pattern: "{i}_t{t}.png".into(),
         params: &[],
+        scaling: crate::images::Scaling::Cover,
+        anchor: crate::images::Anchor::Middle,
     })
 }
