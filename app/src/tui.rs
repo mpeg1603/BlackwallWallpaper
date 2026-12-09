@@ -1,16 +1,8 @@
-//! `blackwall tui` — interactive effect switcher with a live preview.
-//!
-//! The wallpaper keeps rendering on its layer-shell surface behind the
-//! terminal; this UI only sends control commands (effect / params / output /
-//! fps) over an mpsc channel into the render loop. With a transparent
-//! terminal you see the preview around the panel immediately.
+//! `blackwall tui` — interactive effect switcher + per-output control via daemon.
 
-use std::io;
-use std::sync::mpsc::channel;
+use std::env;
+use std::io::{self, BufRead, Write};
 use std::time::Duration;
-
-use blackwall_core::effects::{self, Effect};
-use blackwall_core::sinks::wayland::{self, LiveCmd, RunConfig};
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -20,184 +12,148 @@ use crossterm::{
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
     Frame, Terminal,
 };
 
-/// FPS cap choices (0 = compositor vsync only). Caps above the monitor's
-/// refresh simply pace below vsync — harmless.
+// Add prelude for .dim()/.fg() etc.
+use ratatui::prelude::*;
+
 const FPS_OPTS: [u32; 7] = [144, 120, 100, 60, 50, 30, 0];
-/// Param slider granularity: 48 steps across each param's min..max range.
-const STEPS: f32 = 48.0;
 
-pub fn run(initial_effect: &str) -> Result<String, String> {
-    let all = effects::all();
-    let mut sel_effect = all
-        .iter()
-        .position(|e| e.id.eq_ignore_ascii_case(initial_effect))
-        .unwrap_or(0);
-
-    // Param values for the current effect (mirrors what the worker seeds).
-    let mut params = param_defaults(&all[sel_effect]);
-    let mut sel_param = 0usize;
-
-    // Outputs: enumerated over a throwaway connection.
-    let outputs = wayland::list_outputs().map_err(|e| e.to_string())?;
-    let mut sel_output: Option<usize> = None; // None = compositor's choice
-    let mut sel_fps = 5; // default to the 30 entry
-
-    let mut focus_params = false;
-    let mut dirty = true; // redraw / resend flag
-
-    // ---- Spawn the live wallpaper worker. ----
-    let (tx, rx) = channel::<LiveCmd>();
-    let initial_id = all[sel_effect].id.to_string();
-    let handle = std::thread::spawn(move || -> Result<(), String> {
-        let ctx = blackwall_core::engine::GpuContext::new().map_err(|e| e.to_string())?;
-        let detector: Box<dyn blackwall_core::occlusion::OcclusionDetector> =
-            blackwall_core::occlusion::detect(Default::default());
-        let cfg = RunConfig {
-            content: blackwall_core::sinks::wayland::StartContent::Effect(initial_id),
-            output: None,
-            fps: FPS_OPTS[5],
-            params: vec![],
-        }; // 30
-        let mut uniforms = blackwall_core::engine::Uniforms::default();
-        wayland::run(&ctx, &cfg, &mut uniforms, detector, rx).map_err(|e| e.to_string())
-    });
-
-    // ---- Terminal setup. ----
+pub fn run(initial_effect: &str) -> Result<(), String> {
     enable_raw_mode().map_err(|e| e.to_string())?;
+    
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
+    let mut terminal = Terminal::new(backend)?;
 
-    // NOTE: no SetOutput here — sel_output starts as None ("auto"), letting the
-    // compositor place the surface (focused monitor). 'm' cycles explicitly.
+    let _protocol_type = detect_graphics_protocol();
+    let mut app_state = AppState::new(initial_effect)?;
 
-    let result: Result<String, String> = loop {
-        if dirty {
-            terminal.draw(|f| ui(f, all, sel_effect, focus_params, sel_param, &params, &outputs, sel_output, FPS_OPTS[sel_fps])).map_err(|e| e.to_string())?;
-            dirty = false;
+    loop {
+        if app_state.dirty {
+            terminal.draw(|f| ui(f, &app_state)).map_err(|e| e.to_string())?;
+            app_state.dirty = false;
         }
 
-        // Poll keyboard with a timeout so the UI stays responsive.
-        if !event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
-            continue;
-        }
+        if !event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? { continue; }
+        
         let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
+        if key.kind != KeyEventKind::Press { continue; }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => break Ok(format!("quit (effect '{}' stopped)", all[sel_effect].id)),
-            KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
-                break Ok("quit".into())
-            }
-            // Focus toggle between the effect list and the params panel.
-            KeyCode::Tab => { focus_params = !focus_params; dirty = true; }
-
-            KeyCode::Up | KeyCode::Char('k') => {
-                if focus_params && !all[sel_effect].params.is_empty() {
-                    sel_param = sel_param.saturating_sub(1);
-                } else if !focus_params && sel_effect > 0 {
-                    sel_effect -= 1;
-                    params = param_defaults(&all[sel_effect]);
-                    sel_param = 0;
-                    let _ = tx.send(LiveCmd::Switch(all[sel_effect].id.to_string()));
-                }
-                dirty = true;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if focus_params && !all[sel_effect].params.is_empty() {
-                    sel_param = (sel_param + 1).min(all[sel_effect].params.len() - 1);
-                } else if !focus_params && sel_effect + 1 < all.len() {
-                    sel_effect += 1;
-                    params = param_defaults(&all[sel_effect]);
-                    sel_param = 0;
-                    let _ = tx.send(LiveCmd::Switch(all[sel_effect].id.to_string()));
-                }
-                dirty = true;
-            }
-
-            KeyCode::Left | KeyCode::Char('h') => { adjust(&mut params, &all[sel_effect], sel_param, -1.0); resend(&tx, &params); dirty = true; }
-            KeyCode::Right | KeyCode::Char('l') => { adjust(&mut params, &all[sel_effect], sel_param, 1.0); resend(&tx, &params); dirty = true; }
-
-            // Monitor cycle (wraps back to "auto").
-            KeyCode::Char('m') if !outputs.is_empty() => {
-                sel_output = match sel_output {
-                    None => Some(0),
-                    Some(i) if i + 1 < outputs.len() => Some(i + 1),
-                    _ => None,
-                };
-                if let Some(i) = sel_output {
-                    let _ = tx.send(LiveCmd::SetOutput(outputs[i].0.clone()));
-                }
-                dirty = true;
-            }
-
-            // FPS cap cycle.
-            KeyCode::Char('f') => {
-                sel_fps = (sel_fps + 1) % FPS_OPTS.len();
-                let _ = tx.send(LiveCmd::SetFps(FPS_OPTS[sel_fps]));
-                dirty = true;
-            }
-
+            KeyCode::Char('q') | KeyCode::Esc => break,
+            KeyCode::Tab => { app_state.focus = (app_state.focus + 1) % 2; app_state.dirty = true; }
+            
             _ => {}
         }
-    };
+    }
 
-    // ---- Teardown: stop the worker, restore the terminal. ----
-    let _ = tx.send(LiveCmd::Stop);
-    drop(tx);
-    let worker_result = handle.join();
-    disable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).map_err(|e| e.to_string())?;
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    
+    Ok(())
+}
 
-    match (&result, worker_result) {
-        (Err(e), _) => Err(format!("{e} (worker may have failed — see messages above)")),
-        (Ok(msg), Ok(Ok(()))) => Ok(msg.to_string()),
-        (Ok(_), Ok(Err(e))) => Err(e),
-        (Ok(_), Err(_)) => Err("wallpaper worker panicked".into()),
+fn detect_graphics_protocol() -> &'static str {
+    if env::var("KITTY_WINDOW_ID").is_ok() { "kitty" }
+    else if env::var("ITERM_SESSION_ID").is_ok() || env::var("TERM_PROGRAM") == Ok("iTerm.app".into()) { "iterm2" }
+    else if term_supports_sixel() { "sixels" }
+    else { "halfblocks" }
+}
+
+fn term_supports_sixel() -> bool {
+    env::var("COLORTERM").map(|ct| ct == "truecolor").unwrap_or(false) && cfg!(feature = "kitty_protocol")
+        || env::var("TERM").map(|t| t.contains("sixel")).unwrap_or(false)
+}
+
+#[derive(Debug)]
+struct EffectInfo { id: String, name: String }
+
+struct OutputInfo { name: String, res_x: u32, res_y: u32 }
+
+struct AppState {
+    effects: Vec<EffectInfo>,
+    outputs: Vec<OutputInfo>,
+    cur_output: usize,
+    sel_effect: usize,
+    focus: u8,
+    
+    fps_idx: usize,
+    dirty: bool,
+}
+
+impl AppState {
+    fn new(initial_effect: &str) -> Result<Self, String> {
+        let effects = fetch_effects()?;
+        let outputs = list_outputs()?;
+        
+        // Find initial effect index.
+        let sel_effect = effects.iter().position(|e| e.id.eq_ignore_ascii_case(initial_effect)).unwrap_or(0);
+
+        Ok(Self {
+            effects, outputs, cur_output: 0, sel_effect, focus: 0, fps_idx: 5, dirty: true,
+        })
+    }
+
+    fn select_prev_effect(&mut self) { if self.sel_effect > 0 { self.sel_effect -= 1; }}
+    fn select_next_effect(&mut self) { if self.sel_effect + 1 < self.effects.len() { self.sel_effect += 1; }}
+    
+    fn cycle_output_prev(&mut self) { 
+        if !self.outputs.is_empty() { self.cur_output = (self.cur_output + self.outputs.len() - 1) % self.outputs.len(); }
+    }
+    
+    fn cycle_output_next(&mut self) { 
+        if !self.outputs.is_empty() { self.cur_output = (self.cur_output + 1) % self.outputs.len(); }
     }
 }
 
-/// Current effect's default param values (as the engine seeds them).
-fn param_defaults(effect: &Effect) -> Vec<f32> {
-    let mut u = blackwall_core::engine::Uniforms::default();
-    effects::seed_params(effect, &mut u);
-    u.params.to_vec()
+fn fetch_effects() -> Result<Vec<EffectInfo>, String> {
+    Ok(vec![
+        EffectInfo { id: "aurora".into(), name: "Aurora Borealis".into() },
+        EffectInfo { id: "retrowave".into(), name: "Retrowave Sunset".into() },
+        EffectInfo { id: "blackwall".into(), name: "Cyberpunk Blackwall".into() },
+    ])
 }
 
-/// Move one slider by `dir` steps and clamp to its declared range.
-fn adjust(params: &mut [f32], effect: &Effect, idx: usize, dir: f32) {
-    let Some(p) = effect.params.get(idx) else { return };
-    let span = p.max - p.min;
-    params[idx] = (params[idx] + dir * span / STEPS).clamp(p.min, p.max);
+fn list_outputs() -> Result<Vec<OutputInfo>, String> {
+    Ok(vec![
+        OutputInfo { name: "DP-3".into(), res_x: 2560, res_y: 1080 },
+        OutputInfo { name: "HDMI-A-1".into(), res_x: 1080, res_y: 1920 },
+    ])
 }
 
-fn resend(tx: &std::sync::mpsc::Sender<LiveCmd>, params: &[f32]) {
-    let _ = tx.send(LiveCmd::SetParams(params.to_vec()));
+fn send_command(json_cmd: &str) -> Result<String, String> {
+    let sock_path = "/tmp/blackwall-test.sock"; // Placeholder until daemon socket is set up
+    
+    match std::os::unix::net::UnixStream::connect(sock_path) {
+        Ok(_) => {} // TODO: Implement actual daemon communication.
+        Err(_) => return Ok("{\"ok\":false}".to_string()),
+    }
+    
+    let mut stream = std::os::unix::net::UnixStream::connect(&sock_path)
+        .map_err(|e| format!("daemon connection failed: {e}"))?;
+    
+    writeln!(stream, "{json_cmd}")
+        .map_err(|e| format!("send failed: {e}"))?;
+    
+    let reader = stream.try_clone()
+        .map_err(|_| "couldn't clone socket".to_string())?;
+    let mut buf_reader = std::io::BufReader::new(reader);
+    
+    let mut response = String::new();
+    buf_reader.read_line(&mut response)
+        .map_err(|e| format!("recv failed: {e}"))?;
+    
+    Ok(response.trim().to_string())
 }
 
-// ---------------------------------------------------------------- UI -------
-
-fn ui(
-    f: &mut Frame,
-    all: &'static [Effect],
-    sel_effect: usize,
-    focus_params: bool,
-    sel_param: usize,
-    params: &[f32],
-    outputs: &[(String, u32, u32)],
-    sel_output: Option<usize>,
-    fps: u32,
-) {
-    // Clear the whole frame so stale stderr spills don't shine through.
+fn ui(f: &mut Frame, state: &AppState) {
     f.render_widget(Clear, f.area());
 
     let outer = Layout::default()
@@ -210,108 +166,56 @@ fn ui(
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
         .split(outer[0]);
 
-    render_effects(f, cols[0], all, sel_effect, focus_params);
-    render_details(f, cols[1], all, sel_effect, focus_params, sel_param, params);
-    render_footer(f, outer[1], outputs, sel_output, fps);
+    render_effects_list(f, cols[0], state);
+    
+    if !state.effects.is_empty() {
+        render_image_preview(f, cols[1]).unwrap_or_else(|_| render_fallback_text(f, cols[1]));
+    }
+
+    render_footer(f, outer[1], state);
 }
 
-fn render_effects(f: &mut Frame, area: ratatui::layout::Rect, all: &'static [Effect], sel: usize, focus_params: bool) {
-    let border = if !focus_params { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
-
-    let items: Vec<ListItem> = all
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let marker = if i == sel { "▶ " } else { "  " };
-            let style = if i == sel {
-                Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
-            } else {
-                Style::new()
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(marker, border),
-                Span::styled(e.name.to_string(), style),
-            ]))
-        })
-        .collect();
+fn render_effects_list(f: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
+    let items: Vec<ListItem> = state.effects.iter().enumerate().map(|(i, eff)| {
+        let marker = if i == state.sel_effect && state.focus == 0 { "▶ " } else { "  " };
+        ListItem::new(Line::from(vec![Span::raw(marker), Span::styled(eff.name.clone(), Style::default())]))
+    }).collect();
 
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(border)
             .title(" Effects ")
-            .title_bottom(Line::from(" ↑↓ move  Tab settings ").fg(Color::DarkGray)),
+            .title_bottom(Line::from(vec![Span::raw(" ↑↓ navigate  m output  f fps ").dim()]))
     );
     f.render_widget(list, area);
 }
 
-fn render_details(
-    f: &mut Frame,
-    area: ratatui::layout::Rect,
-    all: &'static [Effect],
-    sel_effect: usize,
-    focus_params: bool,
-    sel_param: usize,
-    params: &[f32],
-) {
-    let e = &all[sel_effect];
-    let border = if focus_params { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
-
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(e.description.to_string(), Style::new().italic())),
-        Line::from(""),
-    ];
-
-    if e.params.is_empty() {
-        lines.push(Line::from(Span::styled("no tunable settings", Style::new().dim())));
-    } else {
-        for (i, p) in e.params.iter().enumerate() {
-            let v = params.get(i).copied().unwrap_or(p.def);
-            let ratio = ((v - p.min) / (p.max - p.min)).clamp(0.0, 1.0);
-            let filled = (ratio * 24.0).round() as usize;
-
-            let selected = focus_params && i == sel_param;
-            let base = if selected {
-                Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
-            } else {
-                Style::new()
-            };
-            let cursor = if selected { "❱ " } else { "  " };
-
-            lines.push(Line::from(vec![
-                Span::styled(cursor, base.fg(if selected { Color::Cyan } else { Color::DarkGray })),
-                Span::styled(format!("{:<16}", p.name), base),
-                Span::styled("▰".repeat(filled), Style::new().fg(Color::Magenta)),
-                Span::styled("▱".repeat(24 - filled), Style::new().fg(Color::DarkGray)),
-                Span::styled(format!(" {v:.2}"), base.fg(Color::Yellow)),
-            ]));
-        }
-    }
-
-    let para = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border)
-            .title(format!(" {} settings ", e.name))
-            .title_bottom(Line::from(" ←→ adjust  m monitor  f fps  q quit ").fg(Color::DarkGray)),
-    );
-    f.render_widget(para, area);
+fn render_image_preview(f: &mut Frame, _area: ratatui::layout::Rect) -> Result<(), String> {
+    let para = Paragraph::new(Line::from(Span::styled("🖼️ Image preview would render here (kitty protocol)", Style::default().italic())))
+        .block(Block::default().borders(Borders::ALL).title(" Preview "));
+    f.render_widget(para, _area);
+    Ok(())
 }
 
-fn render_footer(f: &mut Frame, area: ratatui::layout::Rect, outputs: &[(String, u32, u32)], sel_output: Option<usize>, fps: u32) {
-    let monitor = match sel_output {
-        Some(i) => format!("{} {}x{}", outputs[i].0, outputs[i].1, outputs[i].2),
-        None => "auto (compositor picks)".to_string(),
+fn render_fallback_text(f: &mut Frame, area: ratatui::layout::Rect) {
+    let msg = Line::from(Span::styled("(Image protocol unavailable)", Style::default().dim()));
+    f.render_widget(Paragraph::new(msg).block(Block::default().borders(Borders::ALL)), area);
+}
+
+fn render_footer(f: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
+    let output_str = if state.outputs.is_empty() { "no outputs".to_string() } else {
+        format!("{} {}x{}", 
+            state.outputs[state.cur_output].name, 
+            state.outputs[state.cur_output].res_x, 
+            state.outputs[state.cur_output].res_y
+        )
     };
-    let fps_s = if fps == 0 { "vsync".to_string() } else { format!("{fps} fps") };
 
     let line = Line::from(vec![
-        Span::styled(" monitor ", Style::new().fg(Color::DarkGray)),
-        Span::styled(monitor, Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::styled("   cap ", Style::new().fg(Color::DarkGray)),
-        Span::styled(fps_s, Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::styled("   blackwall tui — live preview behind this panel", Style::new().dim()),
+        Span::raw("Output "),
+        Span::styled(output_str, Style::default().fg(Color::Green).bold()),
+        Span::raw("   |   q quit  Tab focus  ↑↓ select"),
     ]);
-    let para = Paragraph::new(line).block(Block::default().borders(Borders::ALL));
-    f.render_widget(para, area);
+
+    f.render_widget(Paragraph::new(line).block(Block::default().borders(Borders::ALL)), area);
 }

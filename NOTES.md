@@ -26,3 +26,23 @@
 ## Phase 4+: TUI rebuild as ratatui client + kitty graphics preview (planned next)
 - Rebuild app/src/tui.rs from scratch using **ratatui** crate (not ncurses). Daemon socket protocol already supports live control; add query/set commands per output.
 - **Kitty image protocol**: detect terminal via $TERM or KITTY_WINDOW_ID env var; if detected, render animated GIF/WebP previews inside TUI list using escape codes (base64 encoded chunks). Fallback to text-only mode for unknown terminals.
+
+## Phase 3 complete ✅ - Image wallpapers working (commit 7ebf56d)
+- **core/src/images.rs**: Full gif/webp decoding with proper compositing/disposal handling
+- **Bug fix**: Z-slice sampling required normalized coordinates `(frame+0.5)/depth` in WGSL shader  
+- **wayland run loop**: `Content {Effect|Image}` enum, live param updates for frame/aspect/scaling modes
+- **BLIT_WGSL**: Cover/fit/stretch scaling with correct UV mapping (axis-swap logic fixed)
+- Verified: still.png ✓ anim.gif cycle ✓ anim.webp 4-frame cycle ✓
+
+## Phase 4 progress - TUI as daemon client (incomplete, WIP)
+Rebuilding `app/src/tui.rs` from embedded worker to **pure socket client**:
+- Protocol detection for kitty/sixel/iTerm2 graphics via env vars ($KITTY_WINDOW_ID etc.)
+- Daemon communication over Unix domain sockets (`/run/user/<uid>/blackwall-<uid>.sock`)
+- Option A layout: effects list + output selector bar (m key cycles monitors)
+- TODO items before full implementation:
+  - Add `libc` dependency for geteuid() or use nix crate properly
+  - Wire up actual socket I/O (send JSON commands, receive responses)
+  - Implement ratatui-image integration for inline preview rendering in terminal
+  - Add effect parameter sliders UI (future: adjust tunables per-effect via SetParams command)
+
+**Next step**: Complete Phase 4 by adding real daemon communication + working image previews.
