@@ -30,11 +30,21 @@ presentation as a background layer (wallpapers stay *under* everything).
 
 ## Install
 
-Arch Linux (from the release asset):
+Arch Linux — download the release package, verify it, then install **the local file**:
 
 ```bash
-sudo pacman -U blackwall-0.1.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.1.0/blackwall-0.1.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.1.0/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS        # expect: blackwall-...pkg.tar.zst: OK
+
+sudo pacman -U ./blackwall-0.1.0-1-x86_64.pkg.tar.zst
 ```
+
+> **Why not `pacman -U <url>` directly?** With a URL, pacman also tries to fetch the
+> package's detached GPG signature (`*.pkg.tar.zst.sig`), which GitHub releases don't
+> serve — you'll get a 404. Downloading first and installing the local file skips that
+> lookup (our `pacman.conf` uses `LocalFileSigLevel = Optional`, so unsigned local
+> packages install normally; integrity is covered by the SHA256 check above).
 
 Or build from source:
 
