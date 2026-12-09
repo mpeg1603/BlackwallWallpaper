@@ -1,0 +1,731 @@
+//! Wayland sink: present wallpaper frames on a `zwlr_layer_shell_v1` surface
+//! at the *background* layer — an actual desktop wallpaper behind every window.
+//! Requires a wlroots-family compositor (Hyprland, Sway, river...).
+//!
+//! Single-threaded event loop: wayland events and GPU presentation share one
+//! thread; frame pacing is FIFO vsync plus an optional software FPS cap.
+//! A control channel (mpsc) lets another thread — e.g. the TUI — switch
+//! effects or tune parameters live.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use raw_window_handle::{HasWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+use wayland_client::{
+    globals::{registry_queue_init, GlobalListContents},
+    protocol::{wl_compositor::WlCompositor, wl_output, wl_registry::WlRegistry, wl_surface::WlSurface},
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+use crate::effects;
+use crate::engine::{renderer, EngineError, GpuContext, Uniforms};
+
+/// Control messages the run loop accepts (sent by the TUI or tests).
+pub enum LiveCmd {
+    /// Switch to another effect; its default params are re-seeded.
+    Switch(String),
+    /// Override uniform param slots from index 0 (max 8).
+    SetParams(Vec<f32>),
+    /// Change the software FPS cap (0 = vsync only).
+    SetFps(u32),
+    /// Move the wallpaper surface to another output by name.
+    SetOutput(String),
+    Stop,
+}
+
+/// How to start a live run.
+pub struct RunConfig {
+    /// Initial effect id.
+    pub effect_id: String,
+    /// Target output name (`HDMI-A-1`, ...); None = compositor's choice.
+    pub output: Option<String>,
+    /// Software FPS cap on top of vsync pacing; 0 = uncapped (vsync only).
+    pub fps: u32,
+}
+
+/// One discovered display output.
+struct OutputInfo {
+    name: String,
+    width: u32,
+    height: u32,
+    #[allow(dead_code)]
+    proxy: wayland_client::protocol::wl_output::WlOutput,
+}
+
+/// State shared by all wayland event dispatches.
+#[derive(Default)]
+struct AppState {
+    /// Latest configure from the compositor (size in surface pixels).
+    configured: Option<(u32, u32)>,
+    /// Serial of the last un-acked configure.
+    pending_ack: Option<u32>,
+    /// Outputs discovered during registry enumeration.
+    outputs: Vec<OutputInfo>,
+}
+
+impl Dispatch<WlRegistry, GlobalListContents> for AppState {
+    fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WlCompositor, ()> for AppState {
+    fn event(_: &mut Self, _: &WlCompositor, _: <WlCompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<ZwlrLayerShellV1, ()> for AppState {
+    fn event(_: &mut Self, _: &ZwlrLayerShellV1, _: <ZwlrLayerShellV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WlSurface, ()> for AppState {
+    fn event(_: &mut Self, _: &WlSurface, _: <WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrLayerSurfaceV1,
+        event: <ZwlrLayerSurfaceV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Event;
+        if let Event::Configure { serial, width, height, .. } = event {
+            state.configured = Some((width, height));
+            state.pending_ack = Some(serial);
+        }
+    }
+}
+impl Dispatch<wl_output::WlOutput, usize> for AppState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: <wl_output::WlOutput as Proxy>::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_output::Event;
+        if let Event::Name { name, .. } = event {
+            if let Some(o) = state.outputs.get_mut(*idx) {
+                o.name = name;
+            }
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for AppState {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: <ZxdgOutputV1 as Proxy>::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event;
+        if let Event::LogicalSize { width, height } = event {
+            if let Some(o) = state.outputs.get_mut(*idx) {
+                o.width = (width as u32).max(1);
+                o.height = (height as u32).max(1);
+            }
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for AppState {
+    fn event(_: &mut Self, _: &ZxdgOutputManagerV1, _: <ZxdgOutputManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+/// Drain wayland events for up to `timeout` (non-blocking read + dispatch);
+/// used only during sink construction. Returns true if events were processed.
+fn drain_events(queue: &mut EventQueue<AppState>, state: &mut AppState, timeout_ms: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    // Flush first: pending requests only reach the server once written.
+    let _ = queue.flush();
+    let mut ready = false;
+    if let Some(g) = queue.prepare_read() {
+        let fd = g.connection_fd().as_raw_fd();
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: single-threaded use of a valid pollfd for one entry.
+        let r = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
+        ready = r > 0;
+        if ready {
+            let _ = g.read();
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
+    }
+    let n = queue.dispatch_pending(state).unwrap_or(0);
+    ready || n > 0
+}
+
+/// Bind every wl_output global (multi-instance: `Globals::bind` would only ever
+/// return the first one, so go through each registry entry directly), attach an
+/// xdg_output for logical size/name, and pump events until everything
+/// identified (bounded ~1s). Results land in `state.outputs`, indexed like the
+/// wl_output globals appeared.
+fn enumerate_outputs(
+    globals: &wayland_client::globals::GlobalList,
+    queue: &mut EventQueue<AppState>,
+    state: &mut AppState,
+) {
+    let qh = queue.handle();
+
+    // 1) Bind all wl_outputs; user data = slot index for event routing.
+    globals.contents().with_list(|list| {
+        let mut n_wl = 0;
+        for g in list {
+            if g.interface == "wl_output" {
+                n_wl += 1;
+                let idx = state.outputs.len();
+                let proxy: wl_output::WlOutput = globals.registry().bind(g.name, g.version, &qh, idx);
+                state.outputs.push(OutputInfo { name: String::new(), width: 0, height: 0, proxy });
+            }
+        }
+        if std::env::var("BLACKWALL_DEBUG").is_ok() {
+            eprintln!("[blackwall:dbg] bound {n_wl} wl_output(s)");
+        }
+    });
+
+    // 2) Attach an xdg_output per wl_output (carries Name + LogicalSize).
+    //    Compositors without the manager degrade to no size info.
+    if let Ok(manager) = globals.bind::<ZxdgOutputManagerV1, AppState, _>(&qh, 1..=3, ()) {
+        for idx in 0..state.outputs.len() {
+            let proxy = state.outputs[idx].proxy.clone();
+            manager.get_xdg_output(&proxy, &qh, idx);
+        }
+    }
+
+    // 3) Pump events (bounded): wait until every output is named + sized.
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline && !state.outputs.is_empty() {
+        let complete = state.outputs.iter().all(|o| !o.name.is_empty() && o.width > 0);
+        if complete {
+            break;
+        }
+        drain_events(queue, state, 5);
+    }
+    if std::env::var("BLACKWALL_DEBUG").is_ok() {
+        for o in &state.outputs {
+            eprintln!("[blackwall:dbg] out {:?} {}x{}", o.name, o.width, o.height);
+        }
+    }
+}
+
+/// Quick standalone connection that lists the display's outputs. Used by the
+/// TUI to populate its monitor picker without disturbing a running wallpaper.
+pub fn list_outputs() -> Result<Vec<(String, u32, u32)>, EngineError> {
+    let conn = Connection::connect_to_env()
+        .map_err(|e| EngineError(format!("wayland connect failed: {e}")))?;
+    let (globals, mut queue) = registry_queue_init::<AppState>(&conn)
+        .map_err(|e| EngineError(format!("registry init failed: {e}")))?;
+    let mut state = AppState::default();
+    enumerate_outputs(&globals, &mut queue, &mut state);
+    Ok(state
+        .outputs
+        .iter()
+        .filter(|o| !o.name.is_empty())
+        .map(|o| (o.name.clone(), o.width, o.height))
+        .collect())
+}
+
+/// Wrapper giving wgpu raw C handles to our wl_surface / wl_display.
+struct WlWindow {
+    surface_ptr: std::ptr::NonNull<std::ffi::c_void>,
+    display_ptr: std::ptr::NonNull<std::ffi::c_void>,
+    /// Keep proxies alive while wgpu may still read the pointers.
+    _surface: WlSurface,
+}
+
+// SAFETY (all three impls): the C pointers are only consumed by wgpu inside
+// `create_surface`, on this thread, while the owning proxies are provably
+// alive (kept in `self`). Nothing retains or dereferences them afterwards.
+unsafe impl Send for WlWindow {}
+unsafe impl Sync for WlWindow {}
+
+impl HasWindowHandle for WlWindow {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let handle = WaylandWindowHandle::new(self.surface_ptr);
+        // SAFETY: pointer remains valid — `_surface` keeps the proxy alive.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for WlWindow {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        let handle = WaylandDisplayHandle::new(self.display_ptr);
+        // SAFETY: pointer remains valid — connection owns the display.
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(handle.into()) })
+    }
+}
+
+/// Debug/compat: BLACKWALL_LAYER can force a different wlr-layer-shell level
+/// (e.g. "overlay" for diagnosis when another wallpaper daemon competes at
+/// the background level). Defaults to background.
+fn layer_level() -> Layer {
+    match std::env::var("BLACKWALL_LAYER").ok().as_deref() {
+        Some("bottom") => Layer::Bottom,
+        Some("top") => Layer::Top,
+        Some("overlay") => Layer::Overlay,
+        _ => Layer::Background,
+    }
+}
+
+/// Live Wayland wallpaper sink (layer-shell background surface).
+pub struct WaylandSink {
+    conn: Connection,
+    queue: EventQueue<AppState>,
+    state: AppState,
+    #[allow(dead_code)]
+    compositor: WlCompositor,
+    layer_shell: ZwlrLayerShellV1,
+    /// None until the first attach() (a fresh surface per output).
+    wl_surface: Option<WlSurface>,
+    layer_surface: Option<ZwlrLayerSurfaceV1>,
+    width: u32,
+    height: u32,
+}
+
+impl WaylandSink {
+    /// Connect, enumerate outputs, bind globals and attach the first
+    /// layer surface on `output_name` (None = compositor's choice).
+    pub fn new(output_name: Option<&str>) -> Result<Self, EngineError> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| EngineError(format!("wayland connect failed: {e}")))?;
+
+        let (globals, mut queue) = registry_queue_init::<AppState>(&conn)
+            .map_err(|e| EngineError(format!("registry init failed: {e}")))?;
+        let qh: QueueHandle<AppState> = queue.handle();
+
+        // ---- Enumerate outputs (multi-instance global). ----
+        let mut state = AppState::default();
+        enumerate_outputs(&globals, &mut queue, &mut state);
+
+        let compositor: WlCompositor = globals
+            .bind(&qh, 1..=5, ())
+            .map_err(|_| EngineError("compositor lacks wl_compositor".into()))?;
+        let layer_shell: ZwlrLayerShellV1 = globals
+            .bind(&qh, 1..=5, ())
+            .map_err(|_| {
+                EngineError(
+                    "compositor does not support zwlr_layer_shell_v1 \
+                     (wlroots-family required: Hyprland/Sway/river...)"
+                        .into(),
+                )
+            })?;
+
+        // Resolve the requested output by name.
+        let target = match output_name {
+            Some(name) => {
+                let o = state
+                    .outputs
+                    .iter()
+                    .find(|o| o.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        EngineError(format!(
+                            "unknown output '{name}' (seen: {})",
+                            state.outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join(", ")
+                        ))
+                    })?;
+                Some(o.proxy.clone())
+            }
+            None => None,
+        };
+
+        let mut sink = Self {
+            conn,
+            queue,
+            state,
+            compositor,
+            layer_shell,
+            wl_surface: None,
+            layer_surface: None,
+            width: 0,
+            height: 0,
+        };
+        sink.attach(target.as_ref())?;
+        Ok(sink)
+    }
+
+    /// Create a fresh wl_surface + background layer surface on `output` and
+    /// wait for its first configure. A wl_surface carries exactly one role in
+    /// Wayland, so every (re)attach starts from a brand-new surface — the old
+    /// one is destroyed here.
+    fn attach(&mut self, output: Option<&wl_output::WlOutput>) -> Result<(), EngineError> {
+        let qh = self.queue.handle();
+
+        // Tear down any previous attachment first (destroy order: role, then surface).
+        if let Some(old_ls) = self.layer_surface.take() {
+            old_ls.destroy();
+        }
+        if let Some(old_s) = self.wl_surface.take() {
+            old_s.destroy();
+        }
+
+        let wl_surface = self.compositor.create_surface(&qh, ());
+        self.state.configured = None;
+        self.state.pending_ack = None;
+
+        let layer_surface = self.layer_shell.get_layer_surface(
+            &wl_surface,
+            output, // None: compositor picks the output
+            layer_level(),
+            "blackwall".to_string(),
+            &qh,
+            (),
+        );
+        layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Claim exclusive zone: also nudges compositors (Hyprland/NVIDIA) to keep the
+        // fullscreen background in the GPU-composited path instead of a direct-scanout
+        // plane, which screen-capture tools cannot see.
+        layer_surface.set_exclusive_zone(-1);
+        wl_surface.commit();
+
+        self.wl_surface = Some(wl_surface);
+        self.layer_surface = Some(layer_surface);
+
+        // Wait (bounded) for the first configure so we know our size.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.state.configured.is_none() {
+            if Instant::now() > deadline {
+                return Err(EngineError("timed out waiting for layer surface configure".into()));
+            }
+            drain_events(&mut self.queue, &mut self.state, 5);
+        }
+
+        // Ack the first configure (Hyprland expects this).
+        if let Some(serial) = self.state.pending_ack.take() {
+            if let (Some(ls), Some(ws)) = (&self.layer_surface, &self.wl_surface) {
+                ls.ack_configure(serial);
+                ws.commit();
+            }
+        }
+        let _ = self.conn.flush();
+
+        let (w, h) = self.state.configured.unwrap_or((0, 0));
+        if w == 0 || h == 0 {
+            return Err(EngineError("compositor configured a zero-sized surface".into()));
+        }
+        self.width = w;
+        self.height = h;
+        Ok(())
+    }
+
+    /// Move the wallpaper to another output: replaces the whole surface (see
+    /// `attach`). The caller must drop and recreate its wgpu surface, since a
+    /// new wl_surface object backs the attachment now. Returns the new size.
+    pub fn switch_output(&mut self, name: &str) -> Result<(u32, u32), EngineError> {
+        let target = self
+            .state
+            .outputs
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| EngineError(format!("unknown output '{name}'")))?;
+        if target.width == 0 || target.height == 0 {
+            return Err(EngineError(format!("output '{name}' reported no mode")));
+        }
+        let proxy = target.proxy.clone(); // detach borrow from self.state
+        self.attach(Some(&proxy))?;
+        Ok((self.width, self.height))
+    }
+
+    /// Current render size in surface pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Raw C pointers for creating a wgpu surface (requires wayland-client's
+    /// `system` feature; we pass it explicitly to keep intent obvious).
+    pub fn window_handle(&self) -> Result<WlWindow, EngineError> {
+        let ws = self
+            .wl_surface
+            .as_ref()
+            .ok_or_else(|| EngineError("no wl_surface attached".into()))?;
+        let surface_ptr = ws.id().as_ptr();
+        if surface_ptr.is_null() {
+            return Err(EngineError("wl_surface proxy is gone".into()));
+        }
+        let display_ptr = self.conn.display().id().as_ptr();
+        if display_ptr.is_null() {
+            return Err(EngineError(
+                "wl_display pointer unavailable (need wayland-client/system)".into(),
+            ));
+        }
+
+        Ok(WlWindow {
+            surface_ptr: std::ptr::NonNull::new(surface_ptr.cast()).unwrap(),
+            display_ptr: std::ptr::NonNull::new(display_ptr.cast()).unwrap(),
+            _surface: ws.clone(),
+        })
+    }
+
+    /// Drain pending wayland events (non-blocking read, then dispatch); ack
+    /// configures. Returns the new size when the compositor resized us.
+    pub fn pump_events(&mut self) -> Option<(u32, u32)> {
+        let before = self.state.configured;
+
+        // Non-blocking: only read if the socket already has data ready.
+        if let Some(g) = self.queue.prepare_read() {
+            use std::os::fd::AsRawFd;
+            let fd = g.connection_fd();
+            let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: single-threaded use of a valid pollfd; zero timeout.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready > 0 {
+                let _ = g.read();
+            }
+        }
+        let _ = self.queue.dispatch_pending(&mut self.state);
+
+        // Ack any configure the dispatch just recorded.
+        if let Some(serial) = self.state.pending_ack.take() {
+            if let (Some(ls), Some(ws)) = (&self.layer_surface, &self.wl_surface) {
+                ls.ack_configure(serial);
+                ws.commit();
+            }
+        }
+        let _ = self.conn.flush();
+
+        match self.state.configured {
+            Some(size) if Some(size) != before => {
+                self.width = size.0;
+                self.height = size.1;
+                Some(size)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "wayland layer-shell background ({}x{})",
+            self.width, self.height
+        )
+    }
+}
+
+fn surface_config(
+    format: wgpu::TextureFormat,
+    w: u32,
+    h: u32,
+    present_mode: wgpu::PresentMode,
+) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: w.max(1),
+        height: h.max(1),
+        present_mode,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        desired_maximum_frame_latency: 2,
+        view_formats: vec![],
+        color_space: Default::default(),
+    }
+}
+
+/// Everything the render loop owns (pipeline rebuilt on effect switch).
+struct RunState {
+    pipeline: wgpu::RenderPipeline,
+    #[allow(dead_code)]
+    layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+}
+
+fn build_run_state(
+    ctx: &GpuContext,
+    ubo: &renderer::SharedUniformBuffer,
+    format: wgpu::TextureFormat,
+    effect: &effects::Effect,
+) -> Result<RunState, EngineError> {
+    let (pipeline, layout) = crate::engine::build_pipeline(ctx, effect.id, effect.wgsl, format)?;
+    let bind_group = ubo.create_bind_group(ctx, "run-bg", &layout);
+    Ok(RunState { pipeline, layout, bind_group })
+}
+
+/// Run the live wallpaper loop on a fresh layer-shell surface.
+pub fn run(
+    ctx: &GpuContext,
+    cfg: &RunConfig,
+    uniforms: &mut Uniforms,
+    mut detector: Box<dyn crate::occlusion::OcclusionDetector>,
+    ctrl_rx: Receiver<LiveCmd>,
+) -> Result<(), EngineError> {
+    let effect = effects::get(&cfg.effect_id)
+        .ok_or_else(|| EngineError(format!("unknown effect '{}'", cfg.effect_id)))?;
+
+    let mut sink = WaylandSink::new(cfg.output.as_deref())?;
+    eprintln!("[blackwall] {}", sink.describe());
+    eprintln!("[blackwall] {}", detector.describe());
+
+    // Probe once on the initial surface to negotiate formats/present modes;
+    // they are stable across surfaces of one connection, and the probe is
+    // replaced by the live surface right after (output switches recreate it).
+    let win0 = sink.window_handle()?;
+    let probe = ctx
+        .instance
+        .create_surface(win0)
+        .map_err(|e| EngineError(format!("wgpu surface creation failed: {e}")))?;
+    let caps = probe.get_capabilities(&ctx.adapter);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb))
+        .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+
+    // Pick a supported present mode (vsync-paced when possible).
+    let present_mode = [
+        wgpu::PresentMode::AutoVsync,
+        wgpu::PresentMode::Fifo,
+        wgpu::PresentMode::AutoNoVsync,
+        caps.present_modes[0],
+    ]
+    .into_iter()
+    .find(|m| caps.present_modes.contains(m))
+    .unwrap_or(wgpu::PresentMode::Fifo);
+
+    // Build a wgpu surface for the sink's current wl_surface.
+    let make_wgpu_surface = |sk: &WaylandSink| -> Result<wgpu::Surface, EngineError> {
+        let win = sk.window_handle()?;
+        ctx.instance
+            .create_surface(win)
+            .map_err(|e| EngineError(format!("wgpu surface creation failed: {e}")))
+    };
+
+    // The probe surface did the format negotiation; the live one replaces it.
+    drop(probe);
+    let mut surface = make_wgpu_surface(&sink)?;
+
+    let mut frame_budget = if cfg.fps > 0 {
+        Duration::from_secs_f64(1.0 / cfg.fps as f64)
+    } else {
+        Duration::ZERO
+    };
+
+    let ubo = renderer::SharedUniformBuffer::new(ctx);
+    // Seed this effect's default tunable parameters.
+    effects::seed_params(effect, uniforms);
+    let mut rs = build_run_state(ctx, &ubo, format, effect)?;
+
+    let (mut w, mut h) = sink.size();
+    surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
+
+    let start = Instant::now();
+    let mut next_frame = start;
+    eprintln!(
+        "[blackwall] presenting format={:?} mode={} {}",
+        format,
+        if frame_budget == Duration::ZERO { "vsync".to_string() } else { format!("{}fps cap", cfg.fps) },
+        sink.describe()
+    );
+
+    loop {
+        // 1) Wayland bookkeeping (resizes, acks). Cheap; no allocation.
+        if let Some((nw, nh)) = sink.pump_events() {
+            w = nw.max(1);
+            h = nh.max(1);
+            surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
+        }
+
+        // 2) Control channel: effect switches / param tweaks / stop.
+        match ctrl_rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(LiveCmd::Switch(id)) => {
+                if let Some(eff) = effects::get(&id) {
+                    rs = build_run_state(ctx, &ubo, format, eff)?;
+                    effects::seed_params(eff, uniforms);
+                    eprintln!("[blackwall] switched to '{}'", eff.id);
+                } else {
+                    eprintln!("[blackwall] unknown effect '{id}' (ignored)");
+                }
+            }
+            Ok(LiveCmd::SetParams(vals)) => {
+                for (k, v) in vals.iter().enumerate().take(8) {
+                    uniforms.params[k] = *v;
+                }
+            }
+            Ok(LiveCmd::SetFps(fps)) => {
+                frame_budget = if fps > 0 {
+                    Duration::from_secs_f64(1.0 / fps as f64)
+                } else {
+                    Duration::ZERO
+                };
+                next_frame = Instant::now(); // resync pacing after a cap change
+                eprintln!("[blackwall] fps cap: {}", if fps == 0 { "vsync".to_string() } else { format!("{fps}") });
+            }
+            Ok(LiveCmd::SetOutput(name)) => match sink.switch_output(&name) {
+                Ok((nw, nh)) => {
+                    // New wl_surface underneath: swap in a fresh wgpu surface
+                    // (create first so `surface` is never left moved-out).
+                    match make_wgpu_surface(&sink) {
+                        Ok(ns) => {
+                            drop(std::mem::replace(&mut surface, ns));
+                            w = nw.max(1);
+                            h = nh.max(1);
+                            surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
+                            eprintln!("[blackwall] moved to output '{name}' ({}x{})", w, h);
+                        }
+                        Err(e) => eprintln!("[blackwall] wgpu surface recreation failed: {e}"),
+                    }
+                }
+                Err(e) => eprintln!("[blackwall] {e}"),
+            },
+            Ok(LiveCmd::Stop) => break,
+            Err(RecvTimeoutError::Disconnected) => break, // TUI gone: exit cleanly
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        // 3) Occlusion gate: opaque fullscreen window on top => stop rendering.
+        if detector.state() == crate::occlusion::RenderState::Paused {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        // 4) FPS cap pacing (FIFO vsync already paces us at the refresh rate).
+        if frame_budget != Duration::ZERO {
+            next_frame += frame_budget;
+            let now = Instant::now();
+            if next_frame <= now {
+                next_frame = now; // behind schedule: resync instead of burst-catching up
+            } else {
+                std::thread::sleep(next_frame - now);
+            }
+        }
+
+        // 5) Render + present.
+        uniforms.time = start.elapsed().as_secs_f32();
+        uniforms.resolution = [w as f32, h as f32];
+        uniforms.aspect = w as f32 / h as f32;
+        ubo.write(ctx, &uniforms); // upload to GPU — easy to forget!
+
+        match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                renderer::render_to_view(
+                    ctx, &rs.pipeline, &rs.bind_group,
+                    &frame.texture.create_view(&Default::default()),
+                );
+                ctx.queue.present(frame);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Validation => {
+                surface.configure(&ctx.device, &surface_config(format, sink.size().0.max(1), sink.size().1.max(1), present_mode));
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                return Err(EngineError("surface lost (compositor hangup?)".into()));
+            }
+        }
+
+        ctx.tick();
+    }
+
+    Ok(())
+}

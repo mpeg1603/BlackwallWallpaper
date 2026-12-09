@@ -1,0 +1,10 @@
+//! blackwall-core: rendering engine, effect registry and output sinks for the
+//! Blackwall live-wallpaper project.
+
+/// Re-exported wgpu so downstream crates don't need their own (matching) version.
+pub use wgpu;
+
+pub mod effects;
+pub mod engine;
+pub mod occlusion;
+pub mod sinks;
