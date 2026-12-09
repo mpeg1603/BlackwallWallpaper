@@ -1,12 +1,13 @@
-//! BLACKWALL — inspired by the Blackwall of Cyberpunk 2077.
-//! A dark digital void: a vertical wall of corrupted red data streams, drifting
-//! hex-noise blocks, scanline flicker and occasional glitch bursts with RGB split.
-//! All procedural; normalized coordinates only (resolution/ratio agnostic).
+//! BLACKWALL v2 — the Cyberpunk 2077 Blackwall rework (NOT Control's white void).
+//! Reference look: a nearly pure-black digital abyss crossed by thin, tall columns of
+//! scrolling red data strips; hard-edged glitch rectangles flicker near them; one hot
+//! horizontal tear band glows and displaces rows as it crawls. Purely procedural,
+//! normalized coordinates (resolution agnostic), no textures.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "blackwall",
     name: "Blackwall",
-    description: "Corrupted red data-wall in a dark digital void (Cyberpunk 2077 inspired).",
+    description: "Red data-strip wall in a black void with glitch rectangles and a crawling tear band.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -14,133 +15,135 @@ struct Uniforms {
     resolution: vec2<f32>,
     aspect: f32,
     _pad1: f32,
-    p0: vec4<f32>,
+    p0: vec4<f32>, // x=intensity y=strip density z=glitch rate  w=tear glow
     p1: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// ---- hashes & noise (branch-light, texture-free) ----
+fn hash11(p: f32) -> f32 { return fract(sin(p * 127.1) * 43758.5453); }
+fn hash12(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
 
-fn hash11(p: f32) -> f32 {
-    return fract(sin(p * 127.1) * 43758.5453);
-}
-
-fn hash12(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
-}
-
-// Value noise on a unit grid — cheap and smooth.
-fn vnoise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let f2 = f * f * (3.0 - 2.0 * f);
-    let a = hash12(i + vec2<f32>(0.0, 0.0));
-    let b = hash12(i + vec2<f32>(1.0, 0.0));
-    let c = hash12(i + vec2<f32>(0.0, 1.0));
-    let d = hash12(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, f2.x), mix(c, d, f2.x), f2.y);
-}
-
-fn fbm(p: vec2<f32>) -> f32 {
-    var sum = 0.0;
-    var amp = 0.5;
-    var q = p;
-    for (var i = 0; i < 4; i++) {
-        sum += amp * vnoise(q);
-        q = q * 2.03 + vec2<f32>(17.3, 9.1);
-        amp *= 0.5;
-    }
-    return sum;
-}
-
-// Time-quantized hash: changes value at discrete steps (data flicker).
-fn tick_hash(x: f32, y: f32, t: f32, rate: f32) -> f32 {
-    return hash12(vec2<f32>(x, y + floor(t * rate) * 0.017));
+// Quantized-in-time hash: stable between ticks (glyph/data flicker).
+fn tick(x: f32, y: f32, t: f32, rate: f32) -> f32 {
+    return hash12(vec2<f32>(x * 1.37 + 0.11, y + floor(t * rate) * 0.0173));
 }
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    // Normalized space: y in [-1,1], x aspect-corrected — same look at any ratio.
-    var p = (2.0 * frag.xy - u.resolution) / u.resolution.y;
+    let res = u.resolution;
+    var p = (2.0 * frag.xy - res) / res.y;   // y in [-1,1], x aspect-corrected
     let t = u.time;
 
-    // ---- glitch bursts: short windows where everything displaces ----
-    let burst_slot = floor(t * 1.7);
-    let burst_phase = fract(t * 1.7);
-    let burst_active = step(0.82, hash11(burst_slot)) * (1.0 - smoothstep(0.0, 0.35, burst_phase));
+    let intensity = max(u.p0.x, 0.05);
+    let density   = clamp(u.p0.y, 4.0, 64.0);
+    let glitch    = clamp(u.p0.z, 0.0, 1.0);
+    let tear_glow = clamp(u.p0.w, 0.0, 2.0);
 
-    // Horizontal tear during bursts: rows shift sideways.
-    let tear_row = floor(p.y * 42.0);
-    let tear = (hash12(vec2<f32>(tear_row, burst_slot)) - 0.5) * 0.16 * burst_active;
-    p.x += tear;
+    // ---------------- global glitch bursts (sparse, short) ----------------
+    let burst_slot  = floor(t * (0.6 + glitch * 2.4));
+    let burst_phase = fract(t * (0.6 + glitch * 2.4));
+    let burst = step(1.0 - 0.25 * glitch, hash11(burst_slot))
+              * (1.0 - smoothstep(0.0, 0.30, burst_phase));
 
-    // ---- the wall: vertical energy field slightly left/right of center ----
-    // Wall core band with noisy edges drifting slowly.
-    let edge = fbm(vec2<f32>(p.y * 3.0, t * 0.11)) - 0.5;
-    let wall_center = 0.02 * sin(t * 0.07) + edge * 0.10;
-    let wall_d = abs(p.x - wall_center);
+    // During a burst some rows tear sideways; the tear band tears harder (below).
+    let row = floor(p.y * 64.0);
+    p.x += (hash12(vec2<f32>(row, burst_slot)) - 0.5) * 0.10 * burst;
 
-    // Wall body: dense vertical data streams (columns of scrolling glyphs-noise).
-    let col_id = floor((p.x + 4.0) * 90.0);
-    let col_speed = 2.0 + tick_hash(col_id, 3.7, t, 6.0) * 9.0;
-    let dir = select(-1.0, 1.0, tick_hash(col_id, 9.1, t, 1.5) > 0.5);
-    let scroll = p.y * 1.6 + t * col_speed * dir;
-    let cell = vec2<f32>(col_id, floor(scroll * 14.0));
-    let glyph = tick_hash(cell.x, cell.y, t + cell.y * 0.13, 9.0);
+    // ---------------- thin vertical data strips ----------------
+    // Strips live on quantized x lanes; each lane hashes to an on/off + phase + speed.
+    // density = strips across the central [-1.5, 1.5] span -> ~aspect-scaled count on screen
+    let lane_w = 3.0 / density;
+    let lane   = floor(p.x / lane_w);
+    let lx     = (f32(lane) + 0.5) * lane_w; // strip center x for this pixel's lane
 
-    // Streams are brighter near the wall center; body falls off with distance.
-    let core = exp(-wall_d * 22.0);          // bright inner core
-    let body = exp(-wall_d * 4.2) * 0.55;    // wider dim glow
-    let streams = body * smoothstep(0.35, 0.95, glyph);
+    let on      = step(0.35, tick(lane, 1.7, t, 0.9));            // some lanes dead
+    let half_w  = lane_w * mix(0.08, 0.24, hash11(lane * 3.1));   // thin data columns
+    let dx      = abs(p.x - lx);
+    let profile = 1.0 - smoothstep(half_w * 0.35, half_w, dx);    // hard-ish edges
 
-    // Horizontal interference lines crawling across the wall.
-    let scan = 0.75 + 0.25 * sin(p.y * 260.0 + t * 8.0 + fbm(vec2<f32>(p.y * 9.0, t * 0.4)) * 12.0);
+    // Vertical extent: strips don't span the full screen — hashed spans with soft ends.
+    let y0      = mix(-1.6, 0.6, hash11(lane * 7.7));
+    let len     = mix(0.9, 3.2, hash11(lane * 5.3));           // tall streaks, often off-screen
+    let in_span = smoothstep(y0 - 0.08, y0 + 0.06, p.y) * (1.0 - smoothstep(y0 + len - 0.06, y0 + len + 0.08, p.y));
 
-    var intensity = (core * scan * 1.5) + streams;
-    intensity *= 0.85 + 0.15 * sin(t * 47.0);            // mains hum flicker
-    intensity += burst_active * 0.35 * vnoise(vec2<f32>(p.y * 90.0, t * 30.0));
+    // Scrolling glyph dashes inside the strip: bright cells moving up or down.
+    let dir     = select(-1.0, 1.0, tick(lane, 9.2, t, 0.5) > 0.5);
+    let speed   = mix(3.0, 14.0, hash11(lane * 2.9));
+    let scroll  = p.y * 26.0 - t * speed * dir;
+    let cell_id = floor(scroll);
+    let glyph   = tick(lane * 13.0 + cell_id * 0.71, cell_id, t, 7.0);
+    let lit     = step(0.42, glyph);                               // crisp binary glyphs
+    let lane_bright = mix(0.35, 1.0, hash11(lane * 11.3));      // per-strip brightness
+    // A few very hot "header" glyphs at the leading edge of each stream.
+    let head    = smoothstep(0.07, 0.0, abs(fract(scroll * 0.05) - 0.5) - 0.43) * step(0.9, glyph);
 
-    // ---- floating corrupted data blocks (the "leaking" feel) ----
-    let block_grid = p * vec2<f32>(6.0, 10.0);
-    let bid = floor(block_grid);
-    let bhash = hash12(bid + floor(t * 0.9) * 0.37);
-    let block_on = step(0.93, bhash) ;
-    let block_uv = fract(block_grid) - 0.5;
-    let block_mask = block_on * (step(abs(block_uv.x), 0.30) * step(abs(block_uv.y), 0.10));
-    // Blocks only visible near the wall, drifting outward with time.
-    let drift = fract(t * 0.23 + bhash);
-    intensity += block_mask * (1.0 - drift) * exp(-wall_d * 3.0) * 0.9;
+    var strip = on * profile * in_span * lane_bright * (lit * 0.85 + head * 1.6);
+    // Faint continuous carrier line so strips read as full columns at distance.
+    strip += on * profile * in_span * lane_bright * 0.10;
 
-    // ---- deep background: faint static void noise ----
-    let void_n = fbm(p * 2.4 + vec2<f32>(t * 0.02, -t * 0.015));
-    var col = vec3<f32>(0.012, 0.010, 0.016) + void_n * vec3<f32>(0.030, 0.010, 0.014);
+    // ---------------- glitch rectangles ----------------
+    // Hard-edged blocks that snap on near strips for a few frames.
+    let bgrid = p * vec2<f32>(7.0, 13.0);
+    let bid   = floor(bgrid);
+    let bh    = hash12(bid + floor(t * (2.0 + glitch * 6.0)) * 0.53);
+    let bon   = step(1.0 - 0.06 * (0.3 + glitch), bh);
+    let buv   = fract(bgrid) - 0.5;
+    // rectangle mask with an offset slice: two stacked slabs, like corrupted UI blocks
+    let slab1 = step(abs(buv.x), 0.42) * step(abs(buv.y + 0.12), 0.16);
+    let slab2 = step(abs(buv.x - 0.18), 0.20) * step(abs(buv.y - 0.24), 0.09);
+    // Blocks hug the strips: only render where a strip is close-ish or random bursts hit.
+    let near_strip = smoothstep(0.5, 0.1, min(dx / lane_w, 1.0));
+    let block = bon * max(slab1, slab2) * (near_strip + burst);
 
-    // ---- red wall color with hot core ----
-    let red = vec3<f32>(1.00, 0.08, 0.10);
-    let hot = vec3<f32>(1.00, 0.55, 0.45);
-    col += intensity * mix(red, hot, clamp(core * 0.9, 0.0, 1.0));
+    // ---------------- the tear band: one hot horizontal line that crawls ----------------
+    let band_y   = -0.15 + 0.45 * sin(t * 0.13) + 0.08 * sin(t * 0.041 + 1.7);
+    let band_d   = abs(p.y - band_y);
+    // core line + tight glow + wide soft halo
+    let core     = exp(-band_d * 260.0);
+    let glow     = exp(-band_d * 28.0) * 0.5;
+    let halo     = exp(-band_d * 7.0) * 0.14;
+    // the band tears: rows within it slide sideways in quantized slices
+    let slice    = floor(p.y * 90.0);
+    let tear_amt = (1.0 - smoothstep(0.0, 0.22, band_d)) * (0.5 + 0.5 * sin(t * 2.3));
+    p.x += (hash12(vec2<f32>(slice, floor(t * 9.0))) - 0.5) * 0.06 * tear_amt;
+    // bright dashes running along the band
+    let run     = 0.6 + 0.4 * sin(p.x * 40.0 - t * 22.0 + hash11(slice) * 6.0);
+    let band    = (core * 1.8 + glow + halo) * tear_glow * run;
 
-    // ---- RGB split during bursts (sample offset cheat on the same field) ----
-    if (burst_active > 0.01) {
-        let shift = burst_active * 0.012;
-        let g2 = exp(-abs(p.x + shift - wall_center) * 20.0);
-        let b2 = exp(-abs(p.x - shift - wall_center) * 20.0);
-        col.r += g2 * 0.25 * burst_active;
-        col.b += b2 * 0.35 * burst_active;
-    }
+    // ---------------- compose ----------------
+    var col = vec3<f32>(0.004, 0.003, 0.006);                      // near-pure black void
+    // ultra-faint red ambient so the void isn't dead flat
+    let amb = hash12(frag.xy * 0.5 + floor(t * 8.0) * 0.01);
+    col += vec3<f32>(0.014, 0.002, 0.003) * amb;
 
-    // ---- global CRT scanlines + vignette ----
-    let sl = 0.92 + 0.08 * sin(frag.y * 3.14159);
-    col *= sl;
-    let vig = 1.0 - 0.45 * dot(p * 0.55, p * 0.55);
-    col *= clamp(vig, 0.0, 1.0);
+    let red  = vec3<f32>(0.95, 0.06, 0.08);
+    let hot  = vec3<f32>(1.00, 0.45, 0.35);
+    col += intensity * (strip * mix(red, hot, clamp(head, 0.0, 1.0)));
 
-    // dither to kill banding in the dark void
-    col += (hash12(frag.xy + fract(t)) - 0.5) / 180.0;
+    // glitch blocks: flat red slabs with a bright top edge line
+    let edge = step(abs(buv.y + 0.12 - 0.16), 0.02) * slab1;
+    col += intensity * block * (red * 0.55 + edge * hot * 0.8);
+
+    // tear band color runs deep red -> white-hot core
+    col += mix(vec3<f32>(0.7, 0.02, 0.04), vec3<f32>(1.0, 0.65, 0.55), clamp(core * 1.4, 0.0, 1.0)) * band;
+
+    // burst flash: brief full-frame red static
+    col += burst * vec3<f32>(0.10, 0.008, 0.01) * hash12(frag.xy + fract(t));
+
+    // subtle scanlines + vignette + dither
+    col *= 0.94 + 0.06 * sin(frag.y * 3.14159);
+    let vig = clamp(1.0 - 0.5 * dot(p * 0.5, p * 0.5), 0.0, 1.0);
+    col *= vig;
+    col += (hash12(frag.xy + fract(t)) - 0.5) / 200.0;
 
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#,
-    params: &[],
+    params: &[
+        super::EffectParam { name: "Intensity", min: 0.2, max: 2.0, def: 1.0 },
+        super::EffectParam { name: "Strip density", min: 6.0, max: 40.0, def: 18.0 },
+        super::EffectParam { name: "Glitch rate", min: 0.0, max: 1.0, def: 0.45 },
+        super::EffectParam { name: "Tear glow", min: 0.0, max: 2.0, def: 1.0 },
+    ],
 };

@@ -37,9 +37,29 @@ pub fn seed_params(effect: &Effect, u: &mut crate::engine::Uniforms) {
     }
 }
 
+mod crtstatic;
+mod digitalrain;
+mod galaxy;
+mod hyperspace;
+mod ocean;
+mod plasma;
+mod rainglass;
+
 /// All built-in effects.
 pub fn all() -> &'static [Effect] {
-    &[aurora::EFFECT, blackwall::EFFECT, retrowave::EFFECT, test_pattern::EFFECT]
+    &[
+        aurora::EFFECT,
+        blackwall::EFFECT,
+        retrowave::EFFECT,
+        test_pattern::EFFECT,
+        crtstatic::EFFECT,
+        digitalrain::EFFECT,
+        galaxy::EFFECT,
+        hyperspace::EFFECT,
+        ocean::EFFECT,
+        plasma::EFFECT,
+        rainglass::EFFECT,
+    ]
 }
 
 /// Look up an effect by id (case-insensitive).
