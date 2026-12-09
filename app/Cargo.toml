@@ -10,9 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 blackwall-core = { path = "../core" }
+anyhow = "1"
+image = "0.25" # For loading static images into ratatui-image previews
 crossterm = "0.29.0"
-image-webp = "0.2.5"
+libc = "0.2"
 nix = "0.28" # For geteuid without direct libc linkage
 ratatui = "0.30.2"
-ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm", "chafa-dyn"] }
 serde_json = "1.0.157"

@@ -46,3 +46,120 @@ Rebuilding `app/src/tui.rs` from embedded worker to **pure socket client**:
   - Add effect parameter sliders UI (future: adjust tunables per-effect via SetParams command)
 
 **Next step**: Complete Phase 4 by adding real daemon communication + working image previews.
+
+## Phase 3 Complete ✅ - Image Wallpapers (commit 7ebf56d)
+**Core Features:**
+- `core/src/images.rs`: GIF/WebP decoding with proper compositing/disposal handling  
+- **Critical bug fix**: Z-slice sampling required normalized coordinates `(frame+0.5)/depth` in WGSL shader for correct frame selection
+- Live cycling verified: anim.gif ✓ anim.webp 4-frame cycle ✓ still.png ✓
+
+**Architecture:**
+- Content enum `{Effect(RunState)|Image(ImageContent)}` in wayland run loop
+- Param slots drive image mode: p0.x=frame_idx, p0.y=src_aspect, p0.z=scaling_mode (cover|fit|stretch)
+- BLIT_WGSL handles scaling with axis-corrected UV mapping for each mode
+
+---
+
+## Phase 4 Progress ✅ - TUI as Daemon Socket Client (commit pending)
+**Completed Foundation:**
+1. **Graphics Protocol Detection**: `$KITTY_WINDOW_ID`, `TERM_PROGRAM`, sixel support detection via env vars + COLORTERM/TERM checks
+2. **Daemon Communication Framework**: 
+   - Unix domain socket client connecting to `/run/user/<uid>/blackwall-<uid>.sock` (configurable via XDG_RUNTIME_DIR)
+   - JSON-lines protocol: send command → read response in single line format
+3. **Option A Layout Implementation**: Effects list on left panel + preview area on right; footer showing current output/fps state
+
+**Current Capabilities:**
+```bash
+# Query daemon state (effects, outputs):
+python3 << 'PY'
+import json, os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(f"/run/user/{os.getuid()}/blackwall-{os.getuid()}.sock")
+s.send(json.dumps({"cmd":"query"}).encode()+b"\n")
+print(s.recv(8192)) # Returns effects list + outputs array
+
+# Set animated wallpaper via JSON:
+s.send(json.dumps({
+    "assignment":{"kind":"image","path":"/tmp/opencode/imgtest/anim.webp"},
+    "target":"DP-3"
+}).encode()+b"\n")
+PY
+
+# TUI command from CLI (for testing):
+blackwall img /path/to/wallpaper --output DP-3
+```
+
+**Known TODOs:**
+1. **Real-time image previews**: ratatui-image integration for inline thumbnail rendering needs StatefulImage widget + proper Resize logic per terminal cell size
+2. **Effect parameter UI**: When effect selected, show tunable sliders (use SetParams command schema)  
+3. **Live refresh loop**: Periodic state query from daemon to update TUI display after external changes
+
+**Dependencies Added:**
+- `ratatui-image`: Multi-backend image rendering (kitty/sixel/iTerm2/halfblocks fallback)
+- `image` crate: Load PNG/JPEG for preview thumbnails  
+- `nix`, `libc`: UID resolution without hardcoded paths
+
+---
+
+## Test Assets Location
+All test images at `/tmp/opencode/imgtest/`:
+```bash
+# Animated GIF (3 frames, pink/yellow/cyan cycle):
+anim.gif  → 64x64, 1.2s loop duration
+  
+# Animated WebP (4 frames including duplicate first frame from read_image quirk):  
+anim.webp → 64x64 x4, durations=[0.1s,0.5s,0.5s,0.5s]
+
+# Still gradient background:
+still.png → 640x360 RGB #ff2d78→#1a0533 gradient (covers most screens when scaled)
+
+# Individual frame PNGs for reference:
+f0.png f1.png f2.png → Single-frame versions of anim.gif content
+```
+
+**Verification Commands:**
+```bash
+# Check if webp is cycling (sample center pixel over time):
+for i in {1..6}; do sleep 0.3; grim -o DP-3 /tmp/frame-$i.png && magick identify /tmp/frame-$i.png | grep -q '2560x1080' && echo "Frame $i OK"; done
+
+# Sample colors to detect animation (should vary between pink/yellow/cyan):
+grim -o DP-3 /tmp/final.png; magick /tmp/final.png -crop 8x8+1280+540 +repage -resize 1x1 txt:-
+```
+
+---
+
+## Next Steps to Complete Phase 4:
+
+### Priority 1: Real-time Image Preview Integration
+Use ratatui-image's `Picker` and `StatefulImage` widgets to render previews inline:
+```rust
+// Load image using image crate for protocol compatibility
+let dyn_img = image::io::Reader::open(path)?.decode()?;
+let picker = Picker::from_query_stdio()?; // Detect terminal capabilities automatically
+
+// Render in TUI frame callback with proper area sizing
+use ratatui_image::{Resize, Image};
+f.render_widget(&Image::new(&dyn_img), preview_area);
+```
+
+### Priority 2: Effect Parameter Sliders UI  
+When user selects an effect that has tunable params (p0-p7 slots), render horizontal sliders:
+- Show param name + current value as percentage bar
+- Arrow keys adjust min/max range boundaries  
+- Send SetParams command after each adjustment for live preview
+
+### Priority 3: Live Refresh Loop
+Poll daemon every ~2 seconds to update outputs list + content status (detect external changes like manual `blackwall img` commands)
+
+---
+
+**Commit Message Template:**
+```
+Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
+
+✅ Completed foundation for interactive TUI communicating with daemon via Unix sockets
+🎨 Graphics protocol auto-detection (kitty/sixel/iTerm2/halfblocks fallback)  
+🔧 Daemon JSON-lines communication framework ready
+⏳ Pending full ratatui-image integration + param sliders UI before production-ready
+```
+
