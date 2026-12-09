@@ -23,7 +23,7 @@ jobs:
       - name: Install Arch build & release dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git base-devel cargo rust github-cli
+            git base-devel cargo rust vulkan-icd-loader wayland github-cli
 
       - name: Checkout repository
         uses: actions/checkout@v4
