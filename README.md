@@ -20,6 +20,11 @@ presentation as a background layer (wallpapers stay *under* everything).
   Scaling modes `cover` / `fit` / `stretch` / `tile`, each cover/fit placement
   steerable with an anchor (top/bottom/middle/left/right) — set globally in
   config, per wallpaper via CLI/TUI, and persisted with the assignment.
+- **ThemeSwitcher companion effects** — twenty bespoke shaders, one per
+  ThemeSwitcher default theme palette (`plum_gold` … `pink_violet`, plus light
+  themes `arctic_light` / `warm_paper`). TS presets ship with their matching
+  wallpaper as `path = "effect:<id>"`, so switching a theme swaps the desktop
+  backdrop to match automatically.
 - **Folder slideshows** — point any output at a directory and it rotates
   through the images in stable shuffled order (`--interval 30m`), picking up
   added/removed files live; survives daemon restarts via persisted state.

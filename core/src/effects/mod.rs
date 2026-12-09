@@ -58,6 +58,28 @@ mod embers;
 mod holoscan;
 mod searchlight;
 
+// ThemeSwitcher batch — one bespoke effect per TS default theme palette.
+mod plum_gold;
+mod amber_dusk;
+mod sakura_blush;
+mod nordic_frost;
+mod cyber_teal;
+mod emerald_pine;
+mod rose_quartz;
+mod cobalt_steel;
+mod crimson_noir;
+mod mauve_mist;
+mod obsidian_mono;
+mod orchid_dusk;
+mod arctic_light;
+mod warm_paper;
+mod sunset_synth;
+mod solar_terracotta;
+mod tokyo_indigo;
+mod amethyst_night;
+mod violet;
+mod pink_violet;
+
 /// All built-in effects.
 pub fn all() -> &'static [Effect] {
     &[
@@ -83,6 +105,26 @@ pub fn all() -> &'static [Effect] {
         embers::EFFECT,
         holoscan::EFFECT,
         searchlight::EFFECT,
+        plum_gold::EFFECT,
+        amber_dusk::EFFECT,
+        sakura_blush::EFFECT,
+        nordic_frost::EFFECT,
+        cyber_teal::EFFECT,
+        emerald_pine::EFFECT,
+        rose_quartz::EFFECT,
+        cobalt_steel::EFFECT,
+        crimson_noir::EFFECT,
+        mauve_mist::EFFECT,
+        obsidian_mono::EFFECT,
+        orchid_dusk::EFFECT,
+        arctic_light::EFFECT,
+        warm_paper::EFFECT,
+        sunset_synth::EFFECT,
+        solar_terracotta::EFFECT,
+        tokyo_indigo::EFFECT,
+        amethyst_night::EFFECT,
+        violet::EFFECT,
+        pink_violet::EFFECT,
     ]
 }
 

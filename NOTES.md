@@ -218,3 +218,25 @@ Phase 4 WIP→Complete: TUI as socket client with graphics protocol detection
 - per-wallpaper fit persisted as state suffix `image:<path>|<scaling>[:<anchor>]`
   (rsplit-parsed; literal '|' in paths stays path data); CLI --scaling/--anchor,
   TUI path input accepts "<path> scaling[:anchor]"; global config image_anchor added
+
+## v0.4.0 phase 3 — ThemeSwitcher effect batch (20 bespoke effects)
+- one dedicated shader per TS default theme palette, snake_case ids matching the
+  preset themes: plum_gold amber_dusk sakura_blush nordic_frost cyber_teal
+  emerald_pine rose_quartz cobalt_steel crimson_noir mauve_mist obsidian_mono
+  orchid_dusk arctic_light warm_paper sunset_synth solar_terracotta tokyo_indigo
+  amethyst_night violet pink_violet; TS presets carry path = "effect:<id>" so a
+  theme switch re-skins the wallpaper via the existing adapter
+- light themes are genuinely light (arctic/warm paper): veils and pigment blended
+  with mix(), never subtracted — subtracting saturated color from a near-white bg
+  leaves complementary mud (blue-gray smudges where terracotta was intended)
+- cell-membership clipping lesson: per-cell hash-gated blobs whose falloff crosses
+  the cell border get hard-clipped because neighbour cells never evaluate them
+  (mauve_mist blooms, tokyo bokeh, warm_paper washes all shipped square-edged on
+  first pass); keep radii inside the cell or window with fract-distance fades;
+  same for hash keyed on one axis only (tokyo rain hashed rc.x alone → full column
+  of drops) and near-zero normalize() vectors that explode into per-pixel noise
+  (rose_quartz facet lighting uses a clamped dot instead)
+- amethyst_night storm arcs use analytic point-to-segment distance (the synapse
+  miscompile workaround is not needed here); wires verified visible via export QA
+- all 20 validated through `blackwall export <id> --times ...` headlessly, bench
+  worst case 0.141 ms/frame @1920x1080 (previous library worst: 0.371)
