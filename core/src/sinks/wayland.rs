@@ -27,10 +27,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use crate::effects;
 use crate::engine::{renderer, EngineError, GpuContext, Uniforms};
 
-/// Control messages the run loop accepts (sent by the TUI or tests).
+/// Control messages the run loop accepts (sent by the daemon or the TUI).
 pub enum LiveCmd {
     /// Switch to another effect; its default params are re-seeded.
     Switch(String),
+    /// Show an image wallpaper from a file path (png/jpg/gif/webp, static or animated).
+    SetImage(String),
     /// Override uniform param slots from index 0 (max 8).
     SetParams(Vec<f32>),
     /// Change the software FPS cap (0 = vsync only).
@@ -40,15 +42,24 @@ pub enum LiveCmd {
     Stop,
 }
 
+/// What content a run starts with.
+pub enum StartContent {
+    /// Procedural effect by id (+ optional param overrides in RunConfig).
+    Effect(String),
+    /// Image wallpaper file path (png/jpg/jpeg/gif/webp; gif/animated webp supported).
+    Image(String),
+}
+
 /// How to start a live run.
 pub struct RunConfig {
-    /// Initial effect id.
-    pub effect_id: String,
+    /// Initial content.
+    pub content: StartContent,
     /// Target output name (`HDMI-A-1`, ...); None = compositor's choice.
     pub output: Option<String>,
     /// Software FPS cap on top of vsync pacing; 0 = uncapped (vsync only).
     pub fps: u32,
-    /// Initial param overrides applied after the effect's defaults are seeded.
+    /// Initial param overrides applied after the effect's defaults are seeded
+    /// (effects only; ignored for images).
     pub params: Vec<f32>,
 }
 
@@ -552,6 +563,69 @@ fn build_run_state(
     Ok(RunState { pipeline, layout, bind_group })
 }
 
+/// Live wallpaper content on one output: an effect pipeline or an image stack.
+enum Content {
+    Effect(RunState),
+    Image(ImageContent),
+}
+
+struct ImageContent {
+    img: crate::images::GpuImage,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    /// Animation clock base (uniforms.time seconds at load).
+    load_time: f32,
+    scaling: crate::images::Scaling,
+}
+
+/// Decode + upload an image wallpaper and build its pipeline/bind group.
+fn load_image_content(
+    ctx: &GpuContext,
+    ubo: &renderer::SharedUniformBuffer,
+    format: wgpu::TextureFormat,
+    path_str: &str,
+    now_t: f32,
+) -> Result<ImageContent, EngineError> {
+    let path = crate::config::expand_tilde(path_str);
+    let t0 = Instant::now();
+    let frames = crate::images::decode(&path)?;
+    let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let img = crate::images::GpuImage::upload(ctx, &frames)?;
+    let (pipeline, layout) =
+        crate::engine::build_image_pipeline(ctx, "image-blit", crate::images::BLIT_WGSL, format)?;
+
+    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("image-blit-bg"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ubo.buffer.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&img.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&img.sampler),
+            },
+        ],
+    });
+
+    let scaling = crate::images::Scaling::from_name(&crate::config::Config::load().image_scaling);
+    eprintln!(
+        "[blackwall] image '{}': {}x{} x{} frame(s){} decoded in {:.0}ms (scaling={:?})",
+        path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string()),
+        frames.width,
+        frames.height,
+        frames.frame_count,
+        if img.total_s > 0.0 { format!(", {:.1}s loop", img.total_s) } else { String::new() },
+        decode_ms,
+        scaling,
+    );
+
+    Ok(ImageContent { img, pipeline, bind_group, load_time: now_t, scaling })
+}
+
 /// Run the live wallpaper loop on a fresh layer-shell surface.
 pub fn run(
     ctx: &GpuContext,
@@ -560,9 +634,6 @@ pub fn run(
     mut detector: Box<dyn crate::occlusion::OcclusionDetector>,
     ctrl_rx: Receiver<LiveCmd>,
 ) -> Result<(), EngineError> {
-    let effect = effects::get(&cfg.effect_id)
-        .ok_or_else(|| EngineError(format!("unknown effect '{}'", cfg.effect_id)))?;
-
     let mut sink = WaylandSink::new(cfg.output.as_deref())?;
     eprintln!("[blackwall] {}", sink.describe());
     eprintln!("[blackwall] {}", detector.describe());
@@ -613,12 +684,23 @@ pub fn run(
     };
 
     let ubo = renderer::SharedUniformBuffer::new(ctx);
-    // Seed this effect's default tunable parameters, then apply any overrides.
-    effects::seed_params(effect, uniforms);
-    for (k, v) in cfg.params.iter().enumerate().take(8) {
-        uniforms.params[k] = *v;
-    }
-    let mut rs = build_run_state(ctx, &ubo, format, effect)?;
+
+    // Initial content (image loads need the negotiated format + ubo, so here).
+    let mut content: Content = match &cfg.content {
+        StartContent::Effect(id) => {
+            let effect = effects::get(id)
+                .ok_or_else(|| EngineError(format!("unknown effect '{id}'")))?;
+            // Seed this effect's default tunable parameters, then apply overrides.
+            effects::seed_params(effect, uniforms);
+            for (k, v) in cfg.params.iter().enumerate().take(8) {
+                uniforms.params[k] = *v;
+            }
+            Content::Effect(build_run_state(ctx, &ubo, format, effect)?)
+        }
+        StartContent::Image(path) => {
+            Content::Image(load_image_content(ctx, &ubo, format, path, 0.0)?)
+        }
+    };
 
     let (mut w, mut h) = sink.size();
     surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
@@ -644,11 +726,17 @@ pub fn run(
         match ctrl_rx.recv_timeout(Duration::from_millis(2)) {
             Ok(LiveCmd::Switch(id)) => {
                 if let Some(eff) = effects::get(&id) {
-                    rs = build_run_state(ctx, &ubo, format, eff)?;
+                    content = Content::Effect(build_run_state(ctx, &ubo, format, eff)?);
                     effects::seed_params(eff, uniforms);
                     eprintln!("[blackwall] switched to '{}'", eff.id);
                 } else {
                     eprintln!("[blackwall] unknown effect '{id}' (ignored)");
+                }
+            }
+            Ok(LiveCmd::SetImage(path)) => {
+                match load_image_content(ctx, &ubo, format, &path, uniforms.time) {
+                    Ok(ic) => content = Content::Image(ic),
+                    Err(e) => eprintln!("[blackwall] image load failed ({e}) — keeping current"),
                 }
             }
             Ok(LiveCmd::SetParams(vals)) => {
@@ -708,12 +796,26 @@ pub fn run(
         uniforms.time = start.elapsed().as_secs_f32();
         uniforms.resolution = [w as f32, h as f32];
         uniforms.aspect = w as f32 / h as f32;
+
+        // Image mode drives its own param slots: frame index, src aspect, scaling.
+        if let Content::Image(im) = &content {
+            let idx = im.img.frame_at(uniforms.time as f64 - im.load_time as f64);
+            uniforms.params[0] = ((idx as f32) + 0.5) / (im.img.depth as f32).max(1.0); // [0..1] normalized Z, center at slice midpoints
+            uniforms.params[1] = im.img.src_aspect;
+            uniforms.params[2] = im.scaling.as_slot();
+        }
+
         ubo.write(ctx, &uniforms); // upload to GPU — easy to forget!
+
+        let (pipeline, bind_group) = match &content {
+            Content::Effect(e) => (&e.pipeline, &e.bind_group),
+            Content::Image(im) => (&im.pipeline, &im.bind_group),
+        };
 
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 renderer::render_to_view(
-                    ctx, &rs.pipeline, &rs.bind_group,
+                    ctx, pipeline, bind_group,
                     &frame.texture.create_view(&Default::default()),
                 );
                 ctx.queue.present(frame);

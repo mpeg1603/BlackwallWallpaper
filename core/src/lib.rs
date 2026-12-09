@@ -7,6 +7,8 @@ pub use wgpu;
 pub mod config;
 pub mod effects;
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod images;
 pub mod occlusion;
 pub mod sinks;
 

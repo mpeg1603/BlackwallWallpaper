@@ -22,3 +22,7 @@
 - Live control channel (mpsc) into wayland run loop: Switch/SetParams/SetFps/SetOutput/Stop; worker thread in TUI owns GpuContext + sink.
 - Wayland gotchas solved: multi-instance wl_output binding via registry().bind; logical size needs xdg_output_manager_v1 ("unstable" feature); must flush() before polling for events; a wl_surface has ONE role → output switch = destroy + fresh wl_surface + recreate wgpu surface (probe surface used once for format negotiation).
 
+
+## Phase 4+: TUI rebuild as ratatui client + kitty graphics preview (planned next)
+- Rebuild app/src/tui.rs from scratch using **ratatui** crate (not ncurses). Daemon socket protocol already supports live control; add query/set commands per output.
+- **Kitty image protocol**: detect terminal via $TERM or KITTY_WINDOW_ID env var; if detected, render animated GIF/WebP previews inside TUI list using escape codes (base64 encoded chunks). Fallback to text-only mode for unknown terminals.

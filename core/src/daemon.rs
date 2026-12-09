@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Assignment, Config, StateMap};
 use crate::engine::{EngineError, GpuContext};
-use crate::sinks::wayland::{LiveCmd, RunConfig};
+use crate::sinks::wayland::{LiveCmd, RunConfig, StartContent};
 
 type WorkerMap = HashMap<String, Sender<LiveCmd>>;
 
@@ -55,16 +55,28 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     let mut workers: WorkerMap = HashMap::new();
     for (name, w, h) in &outputs {
         let assignment = state.get(name).cloned().unwrap_or_default();
-        let (id, params0) = match &assignment {
-            Assignment::Effect { id, params } => (id.clone(), params.clone()),
-            // Images arrive with Phase 3; until then a persisted image entry
-            // degrades to the default effect rather than blocking startup.
-            Assignment::Image { .. } => (cfg.default_effect.clone(), None),
-        };
 
-        let Some(effect) = crate::effects::get(&id) else {
-            eprintln!("[blackwall] state for '{name}' references unknown effect '{id}' — using '{}'", cfg.default_effect);
-            continue;
+        let (content, start_params, desc) = match &assignment {
+            Assignment::Effect { id, params } => {
+                if crate::effects::get(id).is_none() {
+                    eprintln!(
+                        "[blackwall] state for '{name}' references unknown effect '{id}' — using '{}'",
+                        cfg.default_effect
+                    );
+                    (
+                        StartContent::Effect(cfg.default_effect.clone()),
+                        vec![],
+                        format!("effect:{}", cfg.default_effect),
+                    )
+                } else {
+                    (StartContent::Effect(id.clone()), params.clone().unwrap_or_default(), format!("effect:{id}"))
+                }
+            }
+            Assignment::Image { path } => (
+                StartContent::Image(path.display().to_string()),
+                vec![],
+                format!("image:{}", path.display()),
+            ),
         };
 
         let (tx, rx) = std::sync::mpsc::channel::<LiveCmd>();
@@ -72,8 +84,6 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
 
         let ctx2 = Arc::clone(&ctx);
         let name2 = name.clone();
-        let eff_id = effect.id.to_string();
-        let params0 = params0.unwrap_or_default();
         std::thread::spawn(move || {
             let detector: Box<dyn crate::occlusion::OcclusionDetector> = if opts.no_pause {
                 Box::new(crate::occlusion::NoopDetector)
@@ -82,14 +92,11 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
             };
 
             let mut uniforms = crate::engine::Uniforms::default();
-            // Pre-seed the requested overrides before run() seeds defaults, so
-            // apply them via a quick follow-up command semantics: simpler to
-            // pass through RunConfig.params (seeded inside run()).
             let rcfg = RunConfig {
-                effect_id: eff_id,
+                content,
                 output: Some(name2.clone()),
                 fps: cfg.fps,
-                params: params0,
+                params: start_params,
             };
 
             match crate::sinks::wayland::run(&ctx2, &rcfg, &mut uniforms, detector, rx) {
@@ -97,7 +104,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
                 Err(e) => eprintln!("[blackwall] worker '{name2}' failed: {e}"),
             }
         });
-        eprintln!("[blackwall] worker '{name}' started ({w}x{h}, {})", effect.id);
+        eprintln!("[blackwall] worker '{name}' started ({w}x{h}, {desc})");
     }
 
     if workers.is_empty() {
@@ -218,9 +225,11 @@ fn dispatch(req: &Value, workers: &Arc<WorkerMap>, state: &Arc<Mutex<StateMap>>)
                             applied.push(name.clone());
                         }
                     }
-                    Assignment::Image { .. } => {
-                        // Phase 3 wires image sources into the run loop.
-                        return json!({"ok": false, "error": "image wallpapers arrive in Phase 3 (protocol already supports them)"});
+                    Assignment::Image { path } => {
+                        if let Some(tx) = workers.get(name) {
+                            let _ = tx.send(LiveCmd::SetImage(path.display().to_string()));
+                            applied.push(name.clone());
+                        }
                     }
                 }
             }

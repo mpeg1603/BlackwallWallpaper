@@ -58,7 +58,12 @@ pub fn run(initial_effect: &str) -> Result<String, String> {
         let ctx = blackwall_core::engine::GpuContext::new().map_err(|e| e.to_string())?;
         let detector: Box<dyn blackwall_core::occlusion::OcclusionDetector> =
             blackwall_core::occlusion::detect(Default::default());
-        let cfg = RunConfig { effect_id: initial_id, output: None, fps: FPS_OPTS[5], params: vec![] }; // 30
+        let cfg = RunConfig {
+            content: blackwall_core::sinks::wayland::StartContent::Effect(initial_id),
+            output: None,
+            fps: FPS_OPTS[5],
+            params: vec![],
+        }; // 30
         let mut uniforms = blackwall_core::engine::Uniforms::default();
         wayland::run(&ctx, &cfg, &mut uniforms, detector, rx).map_err(|e| e.to_string())
     });

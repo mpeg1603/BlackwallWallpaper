@@ -30,13 +30,20 @@ pub struct Config {
     pub fps: u32,
     /// Effect shown on outputs with no persisted state yet.
     pub default_effect: String,
+    /// Image wallpaper scaling: "cover" (crop to fill), "fit" (letterbox) or "stretch".
+    pub image_scaling: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let mut p = dirs_config();
         p.push("Wallpapers");
-        Config { wallpapers_dir: p, fps: 0, default_effect: "aurora".into() }
+        Config {
+            wallpapers_dir: p,
+            fps: 0,
+            default_effect: "aurora".into(),
+            image_scaling: "cover".into(),
+        }
     }
 }
 
@@ -150,6 +157,7 @@ impl Config {
                         }
                     }
                     "default_effect" if !v.is_empty() => cfg.default_effect = v.to_string(),
+                    "image_scaling" if !v.is_empty() => cfg.image_scaling = v.to_string(),
                     _ => {}
                 }
             }
@@ -168,6 +176,7 @@ impl Config {
         text.push_str(&format!("wallpapers_dir = \"{}\"\n", Config::default().wallpapers_dir.display()));
         text.push_str("fps = 0 # software cap; 0 = compositor vsync\n");
         text.push_str("default_effect = \"aurora\" # shown on outputs without saved state\n");
+        text.push_str("image_scaling = \"cover\" # cover | fit | stretch\n");
         std::fs::create_dir_all(blackwall_dir())?;
         std::fs::write(path, text)
     }

@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+gif = "0.14.2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+image-webp = "0.2.5"
 libc = "0.2.191"
 pollster = "1.0.3"
 raw-window-handle = "0.6.2"

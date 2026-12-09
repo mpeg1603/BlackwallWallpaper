@@ -259,7 +259,12 @@ fn cmd_run(args: &mut dyn Iterator<Item = String>) {
     #[cfg(target_os = "linux")]
     let result = blackwall_core::sinks::wayland::run(
         &ctx,
-        &blackwall_core::sinks::wayland::RunConfig { effect_id: effect_id.clone(), output, fps, params: vec![] },
+        &blackwall_core::sinks::wayland::RunConfig {
+            content: blackwall_core::sinks::wayland::StartContent::Effect(effect_id.clone()),
+            output,
+            fps,
+            params: vec![],
+        },
         &mut uniforms,
         detector,
         ctrl_rx,
