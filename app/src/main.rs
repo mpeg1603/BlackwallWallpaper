@@ -12,33 +12,299 @@ mod tui;
 
 use std::path::PathBuf;
 
+/// Short on-error summary (missing/unknown command). Full docs live in
+/// `blackwall help`; each command also has its own page via `<cmd> --help`.
 fn usage() -> ! {
     eprintln!(
         "blackwall — live wallpaper utility\n\n\
          USAGE:\n    \
-         blackwall list\n    \
-         blackwall daemon [--no-pause]\n    \
+         blackwall list | outputs | daemon [--no-pause] | stop\n    \
          blackwall effect <id> [--output NAME] [--params v0,...,v7] [--fps N]\n    \
-         blackwall img <path|folder> [--output NAME] [--interval 30m]\n    \
+         blackwall img <path|folder> [--output NAME] [--interval 30m] \
+             [--scaling cover|fit|stretch|tile] [--anchor middle|top|bottom|left|right]\n    \
          blackwall query [--json]\n    \
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
-         blackwall export <effect> [--width N] [--height N] [--times a,b,c] \
+         blackwall export <effect|image> [--width N] [--height N] [--times a,b,c] \
              [--out DIR] [--pattern FMT] [--params v0,...,v7]\n    \
          blackwall bench [--width N] [--height N] [--frames N] [effect...]\n\n\
-         NOTE: effect/img/query talk to the daemon — start it first:\n    \
-         blackwall daemon &   (Hyprland: exec-once = blackwall daemon)\n\n\
-         EXAMPLES:\n    \
-         blackwall daemon\n    \
-         blackwall effect retrowave --output DP-3\n    \
-         blackwall img ~/Pictures/Wallpapers/trip --interval 20m\n    \
-         blackwall query"
+         Run `blackwall help` for the full manual (examples per command,\n\
+         parameter grammar, scaling/anchor combinations), or `blackwall <cmd> --help`\n\
+         for a single command's page."
     );
     std::process::exit(2);
 }
 
+/// Canonical per-command help pages. Rendered by `blackwall <cmd> --help` and
+/// concatenated into the full manual printed by `blackwall help`. One source of
+/// truth so neither surface can drift; `tests::every_command_has_a_help_section`
+/// below fails the build if a dispatched command loses its section.
+const HELP_SECTIONS: &[(&str, &str)] = &[
+    (
+        "list",
+        r#"blackwall list — list available effects
+
+Prints one row per registered effect:  <ID>  <Name>  Description.
+The ID column is what `blackwall effect`, `blackwall run` and `blackwall tui` expect;
+names are matched case-insensitively against IDs.
+
+EXAMPLES:
+    blackwall list                    # everything available
+    blackwall list | grep -i retro    # find effects by name or description"#
+    ),
+    (
+        "outputs",
+        r#"blackwall outputs — list connected Wayland outputs
+
+Prints one line per wl_output global:  <NAME><TAB><WIDTH>x<HEIGHT>  in physical pixels.
+These names are what `--output` takes everywhere else in the CLI.
+
+EXAMPLES:
+    blackwall outputs
+    # DP-3       2560x1440
+    # HDMI-A-1   1920x1080"#
+    ),
+    (
+        "daemon",
+        r#"blackwall daemon [--no-pause] — run the wallpaper daemon
+
+Owns the actual wallpaper layers: one render worker per connected output plus a
+control socket. `effect`, `img`, `query` and `stop` talk to it; assignments persist in
+~/.config/blackwall/state.toml and are restored on every start, so your desktop comes
+back after reboot or a compositor reload.
+
+FLAGS:
+    --no-pause   Never idle workers when an output is fully covered by a
+                 fullscreen client (default: pause-while-covered to save GPU;
+                 detection uses hyprctl clients and fails open).
+
+EXAMPLES:
+    # Hyprland config — the usual way:
+    exec-once = blackwall daemon
+
+    # From a shell:
+    blackwall daemon &               # background it
+    blackwall stop                   # graceful shutdown via the control socket"#
+    ),
+    (
+        "effect",
+        r#"blackwall effect <id> [options] — set an effect as wallpaper
+
+Requires a running daemon (`blackwall daemon`; usually started from exec-once).
+The assignment is persisted and re-applied on daemon start.
+
+ARGUMENTS:
+    id          Effect identifier, e.g. `retrowave` (see `blackwall list`).
+
+OPTIONS:
+    --output NAME     Apply to a single output (`blackwall outputs` for names).
+                      Omit to apply to every connected output.
+    --params v0,...   Up to 8 comma-separated numbers tuning the effect shader.
+                      Values map in order onto uniform slots p0.x..p1.w (max 8);
+                      each effect ignores the slots it does not use, and unused
+                      slots keep their defaults. Accepts negatives and decimals.
+                      Per-effect meaning/ranges: hover the Details panel sliders
+                      in `blackwall tui` — they are labeled per selected effect.
+    --fps N           Cap this assignment's refresh at N frames per second."#
+    ),
+    (
+        "img",
+        r#"blackwall img <path|folder> [options] — set an image or slideshow wallpaper
+
+Requires a running daemon. Routing by what `path` is:
+    .png/.jpg/...  still image, scaled per --scaling/--anchor
+    .gif/.webp     animated; loops forever, same fitment options as stills
+    folder         slideshow rotating through its images (--interval governs dwell)
+
+ARGUMENTS:
+    path          File or directory. `~` is expanded by your shell, not blackwall —
+                  pass an absolute or already-expanded relative path.
+
+OPTIONS:
+    --output NAME     Apply to one output; omit for all outputs.
+    --interval SPEC   Slideshow dwell per image (folders only). Grammar: plain
+                      seconds (`900`) or suffixed `45s` / `20m` / `1h`. Default 30m.
+    --scaling MODE    How the picture fills the output:
+                        cover     scale up, crop overflow to fill — DEFAULT
+                        fit       letterbox so the whole image is visible
+                        stretch   ignore aspect ratio, fill exactly
+                        tile      repeat at native pixel size (no scaling)
+                      Folders always use cover; GIF/WebP honor this too.
+    --anchor A        Focus point for `cover` and `fit`:
+                        middle    default — centered crop / bars split evenly
+                        top|bottom   keep that edge, crop/bar the opposite side
+                        left|right   same, horizontally
+                      Ignored by `stretch` and `tile`.
+
+COMBOS:
+    --scaling cover  + --anchor X : anchor picks which part of the image survives
+                                    the crop; the rest is cut off.
+    --scaling fit    + --anchor X : whole image visible, pushed against edge X,
+                                    letterbox bars on the other side(s).
+    --scaling stretch/tile        : both flags ignored.
+
+EXAMPLES:
+    blackwall img ~/Pictures/Wallpapers/retrowave.jpg --output HDMI-A-1
+    blackwall img ~/Pictures/Wallpapers/trip --interval 20m   # slideshow, all outputs
+    blackwall img wall.png --scaling fit                      # letterbox the whole shot
+    blackwall img wall.png --scaling cover --anchor top       # crop keeps the sky
+    blackwall anim.gif                                        # animated wallpaper"#
+    ),
+    (
+        "query",
+        r#"blackwall query [--json] — show outputs and current assignments
+
+One line per output (`<NAME><TAB><description>`) in human mode; descriptions are
+`effect:<id>`, `image:<path>` or `slideshow:<dir> every Nm`. `--json` emits a single
+JSON object with an "assignments" map (kind, id/path, params, scaling, anchor) and
+the live worker list — handy for scripts.
+
+EXAMPLES:
+    blackwall query
+    # HDMI-A-1   image:/home/you/Pictures/wall.jpg
+    blackwall query --json | jq '.assignments."DP-3".id'"#
+    ),
+    (
+        "stop",
+        r#"blackwall stop — shut the running daemon down
+
+Sends a graceful shutdown over the control socket and waits for confirmation.
+Current assignments are already persisted in ~/.config/blackwall/state.toml, so the
+next `blackwall daemon` start restores them exactly. Fails with exit 1 when no daemon
+is listening."#
+    ),
+    (
+        "run",
+        r#"blackwall run <effect> [options] — standalone live wallpaper (no daemon)
+
+Renders one effect directly on a layer-shell surface without the daemon — useful for
+trying effects ad hoc or running blackwall without exec-once. Nothing is persisted.
+
+OPTIONS:
+    --output NAME     Render on a single output; omit for all outputs.
+    --fps N           Frame cap (0 = sink default / vsync).
+    --keep-for a,b,c  Window classes that do NOT count as occlusion — the effect
+                      keeps rendering while a fullscreen client of one of these
+                      classes covers the screen (default: any fullscreen client
+                      pauses workers, per the daemon's occlusion policy).
+    --no-pause        Disable pausing entirely."#
+    ),
+    (
+        "tui",
+        r#"blackwall tui [effect] — interactive picker with live preview
+
+Full-screen terminal UI. Optional initial effect id (default: aurora). Applies
+selections through the daemon, so start `blackwall daemon` first if you want changes
+to stick.
+
+KEYS:
+    Tab               Cycle focus: browser -> details/sliders -> output selector
+    Up/Down or k/j    Navigate within the focused panel
+    e / w             Browser tab: Effects / Images (images = your wallpaper dir)
+    i                 Type a raw path for an image outside the wallpaper dir
+    Enter             Apply the selection to the selected output
+    Left/Right or h/l Adjust the highlighted effect parameter while in Details
+    o                 Cycle which output receives the next apply
+    f                 Cycle the FPS cap used for applies
+    r                 Refresh daemon status / current assignments
+    q or Esc, Ctrl-C  Quit"#
+    ),
+    (
+        "export",
+        r#"blackwall export <effect|image> [options] — render frames to PNG files
+
+Headless dev/QA tool; needs a GPU but no compositor. If the argument is an existing
+file on disk it renders through the production image-blit pipeline (--scaling and
+--anchor apply); otherwise it must be an effect ID and renders that effect's shader.
+
+ARGUMENTS:
+    target        Effect id, or path to an image file.
+
+OPTIONS:
+    --width N / --height N   Frame size in pixels (default 1920x1080).
+    --times t1,t2,...        Animation times in seconds to render; each becomes one
+                             PNG (default `0,2.5,7` — three frames across the loop).
+                             Stills ignore this beyond frame zero.
+    --out DIR                Output directory (default /tmp/blackwall-preview),
+                             created if missing.
+    --pattern FMT            Filename template: {i} = render index, {t} = time in
+                             seconds (default `{i}_t{t}.png`).
+    --params v0,...          Same 8-slot parameter list as `blackwall effect`.
+    --scaling MODE           Image-pipeline fitment only (cover/fit/stretch/tile).
+    --anchor A               Image-pipeline focus point (middle/top/bottom/left/right)."#
+    ),
+    (
+        "bench",
+        r#"blackwall bench [effects...] [--width N] [--height N] [--frames N]
+
+Synchronized GPU timing: renders the given effects offscreen and reports average
+ms/frame plus an approximate FPS cap per effect, ending with the worst-case row.
+With no effect names given, benchmarks every registered effect (IDs match
+case-insensitively). Needs a GPU; does not touch your desktop.
+
+OPTIONS:
+    --width N / --height N   Benchmark resolution (default 1920x1080).
+    --frames N               Frames per effect (default 60, minimum 1).
+
+EXAMPLES:
+    blackwall bench                        # everything at 1080p
+    blackwall bench retrowave embers       # just these two
+    blackwall bench --width 3840 --height 2160   # 4K cost check"#
+    ),
+];
+
+/// Write a help page to stdout; a closed pipe (`blackwall help | head`) exits 0
+/// quietly instead of panicking in the println! macro.
+fn emit_page(text: &str) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut h = stdout.lock();
+    if writeln!(h, "{text}").is_err() {
+        std::process::exit(0);
+    }
+}
+
+fn print_full_help() {
+    let mut text = format!(
+        "blackwall — live wallpaper utility for Wayland (wgpu effects, images, slideshows)\n\n\
+         USAGE:\n    \
+         blackwall <command> [options]\n    \
+         blackwall help              this manual   (also: --help, -h)\n    \
+         blackwall <cmd> --help      one command's page\n\n\
+         DAEMON MODEL:\n    \
+         `effect`, `img` and `query` talk to a background daemon that owns the wallpaper\n\
+         layers; start it once from your compositor config (Hyprland: `exec-once = blackwall\n\
+         daemon`). Assignments persist in ~/.config/blackwall/state.toml and are restored on\n\
+         every start. `list`, `outputs`, `run`, `export` and `bench` work without any daemon.\n"
+    );
+    for (_, page) in HELP_SECTIONS {
+        text.push_str(page);
+        text.push_str("\n\n");
+    }
+    emit_page(text.trim_end());
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    // Help routing: full manual, per-command pages. Everything below keeps the
+    // original exit codes (unknown command / bad usage stays exit 2 via usage()).
+    match argv.first().map(String::as_str) {
+        Some("help") | Some("--help") | Some("-h") => {
+            print_full_help();
+            return;
+        }
+        _ => {}
+    }
+    if argv.len() >= 2 && (argv[1] == "--help" || argv[1] == "-h") {
+        match HELP_SECTIONS.iter().find(|(c, _)| *c == argv[0]) {
+            Some((_, page)) => emit_page(page),
+            None => usage(),
+        }
+        return;
+    }
+
+    let mut args = argv.into_iter();
     let Some(cmd) = args.next() else { usage() };
 
     match cmd.as_str() {
@@ -505,6 +771,44 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
         Err(e) => {
             eprintln!("export failed: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HELP_SECTIONS;
+
+    /// Every command dispatched by main() must have a help section — catches the
+    /// classic rot where a new command ships without docs (and `<cmd> --help`
+    /// silently falls into usage()). Keep in sync with the match in main().
+    const DISPATCHED_COMMANDS: &[&str] = &[
+        "list", "outputs", "daemon", "effect", "img", "query", "stop", "run", "tui", "export", "bench",
+    ];
+
+    #[test]
+    fn every_command_has_a_help_section() {
+        for cmd in DISPATCHED_COMMANDS {
+            let (name, page) = HELP_SECTIONS
+                .iter()
+                .find(|(c, _)| c == cmd)
+                .unwrap_or_else(|| panic!("no help section for dispatched command '{cmd}'"));
+            assert!(!page.trim().is_empty(), "empty help section for '{cmd}'");
+            // Section pages open with "blackwall <command>" so copy-paste drift is visible.
+            assert!(
+                page.starts_with(&format!("blackwall {name}")),
+                "help section for '{cmd}' does not start with its name: {}",
+                &page[..page.len().min(60)]
+            );
+        }
+    }
+
+    #[test]
+    fn help_section_names_are_unique() {
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, _) in HELP_SECTIONS {
+            assert!(!seen.contains(name), "duplicate help section '{name}'");
+            seen.push(name);
         }
     }
 }

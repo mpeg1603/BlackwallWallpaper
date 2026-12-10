@@ -44,11 +44,12 @@ presentation as a background layer (wallpapers stay *under* everything).
 Arch Linux — download the release package, verify it, then install **the local file**:
 
 ```bash
-curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.3.0/blackwall-0.3.0-1-x86_64.pkg.tar.zst
-curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/v0.2.0/SHA256SUMS
+VERSION=v0.4.1   # check https://github.com/mpeg1603/BlackwallWallpaper/releases for newer
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/${VERSION}/blackwall-0.4.1-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/mpeg1603/BlackwallWallpaper/releases/download/${VERSION}/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS        # expect: blackwall-...pkg.tar.zst: OK
 
-sudo pacman -U ./blackwall-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./blackwall-0.4.1-1-x86_64.pkg.tar.zst
 ```
 
 > **Why not `pacman -U <url>` directly?** With a URL, pacman also tries to fetch the
@@ -87,17 +88,22 @@ Your last setup is saved automatically and restored when the daemon starts.
 
 ## CLI
 
+Full manual: `blackwall help` — every command, flag and combination with examples.
+Single-command page: `blackwall <cmd> --help`.
+
 | Command | Purpose |
 | --- | --- |
-| `blackwall list` | List available effects and their parameters |
+| `blackwall list` | List available effects |
 | `blackwall outputs` | List compositor outputs |
 | `blackwall daemon [--no-pause]` | Start the wallpaper daemon (run once, e.g. via exec-once) |
 | `blackwall effect <id> [--output NAME] [--params v0,...] [--fps N]` | Apply a procedural effect |
 | `blackwall img <path\|folder> [--output NAME] [--interval 30m] [--scaling cover\|fit\|stretch\|tile] [--anchor middle\|top\|bottom\|left\|right]` | Apply an image/GIF/WebP wallpaper (with fit options), or a folder slideshow |
 | `blackwall query [--json]` | Show current per-output assignments |
+| `blackwall stop` | Shut the daemon down cleanly |
 | `blackwall run <effect> ...` | One-off render without the daemon (preview/testing) |
 | `blackwall tui [effect]` | Interactive control panel talking to the daemon |
-| `blackwall export <effect> [--width N] [--height N] [--times a,b,c] [--out DIR]` | Render frames to PNG |
+| `blackwall export <effect\|image> [--width N] [--height N] [--times a,b,c] [--out DIR] [--pattern FMT]` | Render frames to PNG (effects or image fitment QA) |
+| `blackwall bench [effects...] [--frames N]` | Per-effect GPU cost table (ms/frame) |
 
 ## TUI keys
 
