@@ -1,14 +1,17 @@
-//! RETROWAVE — classic synthwave outrun scene, v4.
+//! RETROWAVE — classic synthwave outrun scene, v5.
 //! Horizon sits mid-screen; a dense neon grid runs to the vanishing point while
 //! distant mountains render as pure wireframe polygon meshes (edges glowing on
 //! near-black facets), sitting right on the grid plane. Banded retro sun,
 //! starfield sky and subtle CRT treatment on top. Fully procedural, normalized
 //! coordinates only (resolution/ratio agnostic).
+//! v5: "Sky darkness" now scales ONLY the gradient backdrop — stars and sun keep
+//! full brightness at any sky setting; each has its own on/off toggle param
+//! ("Stars"/"Sun", hard threshold 0.5) with the sun's glow scaling along with it.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "retrowave",
     name: "Retrowave Horizon",
-    description: "Synthwave grid to the horizon with banded sun and wireframe mesh mountains.",
+    description: "Synthwave grid to the horizon with banded sun and wireframe mesh mountains. Sky darkness dims only the gradient; Stars and Sun have independent on/off toggles.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -103,24 +106,34 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         col = mix(vec3<f32>(0.45, 0.10, 0.38) * 0.55, SKY_TOP, smoothstep(0.0, 0.62, sky_t));
         col = mix(col, vec3<f32>(0.16, 0.05, 0.30), (1.0 - smoothstep(0.22, 0.68, sky_t)) * 0.6);
 
-        // Stars: hashed cells high in the sky, twinkling.
+        // Sky darkness/brightness (param slot 4 / p1.x): scales ONLY the gradient
+        // backdrop above — stars and sun are composited afterwards at full
+        // brightness, so they never fade with this knob. 0 = black sky .. 1 default.
+        col *= clamp(u.p1.x, 0.0, 1.0);
+
+        // Independent field toggles (param slots 5 & 6 / p1.y, p1.z): hard switch at
+        // threshold 0.5 so TUI sliders / CLI values read cleanly (< 0.5 = off).
+        let stars_on = step(0.5, u.p1.y);   // "Stars" toggle
+        let sun_on = step(0.5, u.p1.z);     // "Sun" toggle (disc + glow scale together)
+
+        // Stars: hashed cells high in the sky, twinkling — unaffected by Sky darkness.
         let star_cell = floor(q * 95.0);
         let star_h = hash12(star_cell);
         let star_on = step(0.986, star_h);
         let twinkle = 0.6 + 0.4 * sin(t * (2.0 + star_h * 6.0) + star_h * 40.0);
         let star_d = length(fract(q * 95.0) - 0.5);
-        col += vec3<f32>(0.9, 0.95, 1.0) * star_on * twinkle
+        col += vec3<f32>(0.9, 0.95, 1.0) * star_on * twinkle * stars_on
              * smoothstep(0.16, 0.0, star_d) * smoothstep(hor + 0.18, hor + 0.5, q.y);
 
-        // ---- Retro sun: banded disc, yellow top -> magenta bottom ----
+        // ---- Retro sun: banded disc, yellow top -> magenta bottom (own toggle) ----
         let sun_c = vec2<f32>(0.0, hor + 0.40);
         let sun_r = 0.42;
         let d = length(q - sun_c);
 
         col += mix(vec3<f32>(1.0, 0.35, 0.25), vec3<f32>(0.9, 0.2, 0.6), smoothstep(0.0, sun_r * 2.2, d))
-             * exp(-max(d - sun_r, 0.0) * 7.0) * 0.5;
+             * exp(-max(d - sun_r, 0.0) * 7.0) * 0.5 * sun_on;
 
-        let in_disc = smoothstep(sun_r, sun_r - 0.012, d);
+        let in_disc = smoothstep(sun_r, sun_r - 0.012, d) * sun_on;
         if (in_disc > 0.0) {
             let gy = clamp((q.y - (sun_c.y - sun_r)) / (2.0 * sun_r), 0.0, 1.0);
             let grad_col = mix(vec3<f32>(0.95, 0.15, 0.55), vec3<f32>(1.0, 0.85, 0.25), gy * gy);
@@ -134,9 +147,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let pulse = 0.92 + 0.08 * sin(t * 3.0);
             col = mix(col, mix(grad_col * pulse, vec3<f32>(0.40, 0.06, 0.22), is_gap), in_disc);
         }
-
-        // Sky darkness (param slot 4 / p1.x): 0 = black sky, 1 = brightest (default).
-        col *= clamp(u.p1.x, 0.0, 1.0);
 
         // ---- Wireframe mesh mountains: two parallax ridgelines sitting on the grid plane.
         // Each layer is a triangulated strip whose vertices live at integer column
@@ -255,6 +265,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         super::EffectParam { name: "Scroll speed",     min: -1.0, max: 3.0, def: 1.0 },
         super::EffectParam { name: "Horizon height",   min: -0.25, max: 0.25, def: -0.08 },
         super::EffectParam { name: "Mountain height",  min: 0.2,  max: 2.0, def: 1.0 },
-        super::EffectParam { name: "Sky darkness",     min: 0.0,  max: 1.0, def: 1.0 },
+        super::EffectParam { name: "Sky darkness",     min: 0.0,  max: 1.0, def: 1.0 },   // gradient backdrop only; stars/sun unaffected
+        super::EffectParam { name: "Stars",            min: 0.0,  max: 1.0, def: 1.0 },   // starfield toggle (>= 0.5 on)
+        super::EffectParam { name: "Sun",              min: 0.0,  max: 1.0, def: 1.0 },   // sun + glow toggle (>= 0.5 on)
     ],
 };
