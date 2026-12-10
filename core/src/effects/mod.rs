@@ -25,21 +25,21 @@ pub struct Effect {
     pub description: &'static str,
     /// WGSL fragment shader source; must export `fn fs_main(...) -> vec4<f32>`.
     pub wgsl: &'static str,
-    /// Tunable parameters, in order, mapped to uniform slots p0.x, p0.y, ... (max 8).
+    /// Tunable parameters, in order, mapped to uniform slots p0.x, p0.y, ... (max 16).
     pub params: &'static [EffectParam],
 }
 
 /// Seed a uniforms block with an effect's default parameter values.
 pub fn seed_params(effect: &Effect, u: &mut crate::engine::Uniforms) {
     u.reset_params();
-    for (i, p) in effect.params.iter().enumerate().take(8) {
+    for (i, p) in effect.params.iter().enumerate().take(16) {
         u.params[i] = p.def;
     }
 }
 
 mod crtstatic;
 mod digitalrain;
-mod galaxy;
+mod gasgiant;
 mod hyperspace;
 mod ocean;
 mod plasma;
@@ -90,7 +90,7 @@ pub fn all() -> &'static [Effect] {
         test_pattern::EFFECT,
         crtstatic::EFFECT,
         digitalrain::EFFECT,
-        galaxy::EFFECT,
+        gasgiant::EFFECT,
         hyperspace::EFFECT,
         ocean::EFFECT,
         plasma::EFFECT,

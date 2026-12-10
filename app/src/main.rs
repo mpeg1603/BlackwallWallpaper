@@ -99,8 +99,8 @@ ARGUMENTS:
 OPTIONS:
     --output NAME     Apply to a single output (`blackwall outputs` for names).
                       Omit to apply to every connected output.
-    --params v0,...   Up to 8 comma-separated numbers tuning the effect shader.
-                      Values map in order onto uniform slots p0.x..p1.w (max 8);
+    --params v0,...   Up to 16 comma-separated numbers tuning the effect shader.
+                      Values map in order onto uniform slots p0.x..p3.w (max 16);
                       each effect ignores the slots it does not use, and unused
                       slots keep their defaults. Accepts negatives and decimals.
                       Per-effect meaning/ranges: the labeled sliders on the params
@@ -245,7 +245,7 @@ OPTIONS:
                              created if missing.
     --pattern FMT            Filename template: {i} = render index, {t} = time in
                              seconds (default `{i}_t{t}.png`).
-    --params v0,...          Same 8-slot parameter list as `blackwall effect`.
+    --params v0,...          Same 16-slot parameter list as `blackwall effect`.
     --scaling MODE           Image-pipeline fitment only (cover/fit/stretch/tile).
     --anchor A               Image-pipeline focus point (middle/top/bottom/left/right)."#
     ),
@@ -707,7 +707,7 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
     let mut times: Vec<f32> = vec![0.0, 2.5, 7.0];
     let mut out_dir = PathBuf::from("/tmp/blackwall-preview");
     let mut pattern = "{i}_t{t}.png".to_string();
-    let mut param_ovr = [0f32; 8];
+    let mut param_ovr = [0f32; 16];
     let mut has_override = false;
     let mut scaling = blackwall_core::images::Scaling::Cover;
     let mut anchor = blackwall_core::images::Anchor::Middle;
@@ -741,7 +741,7 @@ fn cmd_export(args: &mut dyn Iterator<Item = String>) {
             // Per-effect param overrides: "--params 0.8,1.2,..." maps to params[0..].
             "--params" => {
                 if let Some(spec) = args.next() {
-                    for (k, v) in spec.split(',').enumerate().take(8) {
+                    for (k, v) in spec.split(',').enumerate().take(16) {
                         param_ovr[k] = v.trim().parse().unwrap_or(param_ovr[k]);
                         has_override = true;
                     }

@@ -43,7 +43,7 @@ pub enum LiveCmd {
     Switch(String),
     /// Show an image wallpaper from a file path (png/jpg/gif/webp, static or animated).
     SetImage(SetImageData),
-    /// Override uniform param slots from index 0 (max 8).
+    /// Override uniform param slots from index 0 (max 16).
     SetParams(Vec<f32>),
     /// Change the software FPS cap (0 = vsync only).
     SetFps(u32),
@@ -740,7 +740,7 @@ pub fn run(
                 .ok_or_else(|| EngineError(format!("unknown effect '{id}'")))?;
             // Seed this effect's default tunable parameters, then apply overrides.
             effects::seed_params(effect, uniforms);
-            for (k, v) in cfg.params.iter().enumerate().take(8) {
+            for (k, v) in cfg.params.iter().enumerate().take(16) {
                 uniforms.params[k] = *v;
             }
             Content::Effect(build_run_state(ctx, &ubo, format, effect)?)
@@ -788,7 +788,7 @@ pub fn run(
                 }
             }
             Ok(LiveCmd::SetParams(vals)) => {
-                for (k, v) in vals.iter().enumerate().take(8) {
+                for (k, v) in vals.iter().enumerate().take(16) {
                     uniforms.params[k] = *v;
                 }
             }

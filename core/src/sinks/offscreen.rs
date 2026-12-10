@@ -95,7 +95,7 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
         if let Some(effect) = effect_ref {
             effects::seed_params(effect, &mut u);
             // Caller-provided overrides replace the seeded defaults slot-by-slot.
-            for (k, v) in job.params.iter().enumerate().take(8) {
+            for (k, v) in job.params.iter().enumerate().take(16) {
                 u.params[k] = *v;
             }
         }

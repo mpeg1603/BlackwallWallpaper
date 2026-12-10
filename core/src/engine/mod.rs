@@ -109,9 +109,11 @@ impl GpuContext {
     }
 }
 
-/// Uniform block shared by every effect. 64 bytes, identical layout on the
+/// Uniform block shared by every effect. 96 bytes, identical layout on the
 /// WGSL side (explicit padding — vec2/vec4 have different alignment rules in
-/// uniform address space than Rust's natural repr(C) packing).
+/// uniform address space than Rust's natural repr(C) packing). Shaders that
+/// only declare through p1 stay a valid prefix view of this buffer: later
+/// fields simply extend past their declared struct.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Uniforms {
@@ -127,8 +129,8 @@ pub struct Uniforms {
     /// Alignment pad: WGSL aligns vec4 to 16 in uniform space.
     pub _pad2: [f32; 2],
     /// Per-effect tunable parameters (TUI-adjustable). Meaning is defined by
-    /// each effect; shaders read them as p0/p1 vec4s. Unused slots are 0.
-    pub params: [f32; 8],
+    /// each effect; shaders read them as p0/p1/p2/p3 vec4s. Unused slots are 0.
+    pub params: [f32; 16],
 }
 
 impl Default for Uniforms {
@@ -140,7 +142,7 @@ impl Default for Uniforms {
             aspect: 1.0,
             _pad1: 0.0,
             _pad2: [0.0; 2],
-            params: [0.0; 8],
+            params: [0.0; 16],
         }
     }
 }
@@ -148,7 +150,7 @@ impl Default for Uniforms {
 impl Uniforms {
     /// Reset the tunable parameters (call when switching effects).
     pub fn reset_params(&mut self) {
-        self.params = [0.0; 8];
+        self.params = [0.0; 16];
     }
 }
 
