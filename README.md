@@ -108,12 +108,14 @@ Single-command page: `blackwall <cmd> --help`.
 ## TUI keys
 
 ```
-Tab        focus: browser → details/params → outputs
-↑ ↓ / j k  move within panel          o    cycle target output
-← → / h l  adjust focused param (live) Enter apply selection to target
-e / w      effects / images tab       i    type a raw wallpaper path
-f          fps cap cycle              r    refresh state
-q / Esc    quit
+Tab / ⇧Tab  cycle sections+panels: effects list → params sliders → images → settings → outputs
+1 .. 4      jump to a section              ↑ ↓ / j k  move within panel
+← → / h l   adjust focused param (live)    Enter apply selection to target output
+o           cycle target output            f fps cap cycle     r refresh state
+-           Images: add wallpaper source folder (remembered; scanned recursively)
+Del         Images: remove selected source from the list (files on disk stay)
+i           Images: apply an arbitrary path (<path> [scaling[:anchor]])
+q / Esc     quit
 ```
 
 ## Configuration
@@ -121,12 +123,16 @@ q / Esc    quit
 `~/.config/blackwall/config.toml` (user defaults, created on first run):
 
 ```toml
-wallpapers_dir = "~/Pictures/wallpapers"  # scanned by the TUI image browser
-fps = 0                                    # 0 = compositor vsync; or a cap like 60
-default_effect = "aurora"                  # used when no state exists yet
-image_scaling = "cover"                    # cover | fit | stretch | tile
-image_anchor = "middle"                   # middle | top | bottom | left | right — which slice cover keeps / where fit puts the image
+image_dirs = ["~/Pictures/wallpapers"]  # TUI image sources; scanned recursively
+fps = 0                                  # 0 = compositor vsync; or a cap like 60
+default_effect = "aurora"                # used when no state exists yet
+image_scaling = "cover"                  # cover | fit | stretch | tile
+image_anchor = "middle"                  # middle | top | bottom | left | right — which slice cover keeps / where fit puts the image
 ```
+
+The legacy single-folder key `wallpapers_dir` still parses: if a config has it
+without `image_dirs`, it seeds the source list once (then you manage sources in
+the TUI Images section, persisted as `image_dirs`).
 
 `~/.config/blackwall/state.toml` is written by the daemon — don't edit it while
 running.

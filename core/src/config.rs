@@ -34,8 +34,13 @@ impl Default for Assignment {
 /// User-managed defaults. Missing file or broken fields fall back to defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Folder the TUI/browser offers for image wallpapers.
+    /// Legacy single wallpaper folder. Kept for compatibility: when a config
+    /// file has this key but no `image_dirs`, it seeds that list once (see
+    /// [`Config::load`]). Nothing else reads it anymore.
     pub wallpapers_dir: PathBuf,
+    /// Wallpaper source folders offered by the TUI Images section; each is
+    /// scanned recursively for images. Persisted as a TOML string array.
+    pub image_dirs: Vec<PathBuf>,
     /// Default software FPS cap (0 = compositor vsync only).
     pub fps: u32,
     /// Effect shown on outputs with no persisted state yet.
@@ -44,6 +49,11 @@ pub struct Config {
     pub image_scaling: String,
     /// Anchor for cover crops / fit letterboxing: middle | top | bottom | left | right.
     pub image_anchor: String,
+    /// Load-time bookkeeping, never a config key: true when this load seeded
+    /// `image_dirs` from a legacy `wallpapers_dir` line because the file had
+    /// no `image_dirs` key. Callers (the TUI) may [`Config::save`] once so the
+    /// migration is persisted instead of re-derived on every start.
+    pub migrated_from_legacy: bool,
 }
 
 impl Default for Config {
@@ -52,12 +62,44 @@ impl Default for Config {
         p.push("Wallpapers");
         Config {
             wallpapers_dir: p,
+            image_dirs: Vec::new(),
             fps: 0,
             default_effect: "aurora".into(),
             image_scaling: "cover".into(),
             image_anchor: "middle".into(),
+            migrated_from_legacy: false,
         }
     }
+}
+
+/// Parse a TOML string-array value (`["a", "b"]`) into its entries. Returns
+/// `None` when the shape doesn't match, so callers can keep defaults instead.
+/// Inline `#` comments are stripped first — paths containing '#' aren't
+/// supported as array members (same caveat as every other key here).
+fn parse_string_array(v: &str) -> Option<Vec<String>> {
+    let v = v.split('#').next().unwrap_or(v).trim();
+    let inner = v.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.trim().is_empty() {
+        return Some(Vec::new()); // explicit `[]` — an intentional empty list
+    }
+    Some(
+        inner
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                // Strip one layer of quotes (not trim_matches — that would eat
+                // consecutive/escaped ones), then minimally unescape.
+                let s = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(s);
+                s.replace("\\\"", "\"").replace("\\\\", "\\")
+            })
+            .collect(),
+    )
+}
+
+/// Escape a string for use inside TOML basic quotes.
+fn escape_toml(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Per-output persisted state (what the daemon last showed there).
@@ -203,8 +245,20 @@ fn assignment_to_str(a: &Assignment) -> String {
 impl Config {
     /// Load config, falling back to defaults on any problem.
     pub fn load() -> Self {
+        let text = std::fs::read_to_string(config_path()).unwrap_or_default();
+        Config::from_text(&text)
+    }
+
+    /// Parse a config file's text (pure — no I/O, so it is unit-testable).
+    /// Handles the legacy `wallpapers_dir` → `image_dirs` migration: when the
+    /// file has a `wallpapers_dir` key but no `image_dirs` key, the legacy dir
+    /// seeds the list once and `migrated_from_legacy` is set so callers can
+    /// persist it with [`Config::save`]. An explicit (even empty) `image_dirs`
+    /// key always wins — an emptied list stays empty.
+    pub fn from_text(text: &str) -> Self {
         let mut cfg = Config::default();
-        let Ok(text) = std::fs::read_to_string(config_path()) else { return cfg };
+        let mut saw_wallpapers_dir = false;
+        let mut saw_image_dirs = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -213,7 +267,18 @@ impl Config {
             if let Some((k, v)) = line.split_once('=') {
                 let (k, v) = (k.trim(), v.trim().trim_matches('"'));
                 match k {
-                    "wallpapers_dir" => cfg.wallpapers_dir = expand_tilde(v),
+                    "wallpapers_dir" => {
+                        cfg.wallpapers_dir = expand_tilde(v);
+                        saw_wallpapers_dir = true;
+                    }
+                    "image_dirs" => {
+                        saw_image_dirs = true;
+                        // Strip an inline comment before parsing the array.
+                        let raw = v.split('#').next().unwrap_or(v).trim();
+                        if let Some(list) = parse_string_array(raw) {
+                            cfg.image_dirs = list.iter().map(|s| expand_tilde(s)).collect();
+                        }
+                    }
                     "fps" => {
                         if let Ok(f) = v.parse() {
                             cfg.fps = f;
@@ -226,7 +291,48 @@ impl Config {
                 }
             }
         }
+        // Migration: legacy key present, new key absent → seed once.
+        if saw_wallpapers_dir && !saw_image_dirs {
+            cfg.image_dirs = vec![cfg.wallpapers_dir.clone()];
+            cfg.migrated_from_legacy = true;
+        }
         cfg
+    }
+
+    /// Serialize back to config.toml text (pure — unit-testable). Written by
+    /// [`Config::save`] when the TUI persists image sources. NOTE: value lines
+    /// carry no trailing `#` comments — the hand-rolled scalar parser can't
+    /// strip inline comments, so anything it wouldn't understand here would be
+    /// silently dropped on reload (comments go on their own lines instead).
+    pub fn to_text(&self) -> String {
+        let mut t = String::new();
+        t.push_str("# blackwall config — managed partly by `blackwall tui`; safe to hand-edit\n");
+        // Legacy key, kept so older readers keep working; seeds image_dirs once when present.
+        t.push_str(&format!(
+            "wallpapers_dir = \"{}\"\n",
+            escape_toml(&self.wallpapers_dir.display().to_string())
+        ));
+        let dirs: Vec<String> = self.image_dirs.iter().map(|d| format!("\"{}\"", escape_toml(&d.display().to_string()))).collect();
+        // image_dirs = [] — wallpaper sources, scanned recursively by the TUI.
+        t.push_str(&format!("image_dirs = [{}]\n", dirs.join(", ")));
+        // fps: software cap; 0 = compositor vsync.
+        t.push_str(&format!("fps = {}\n", self.fps));
+        t.push_str(&format!("default_effect = \"{}\"\n", escape_toml(&self.default_effect)));
+        // image_scaling: cover | fit | stretch | tile
+        t.push_str(&format!("image_scaling = \"{}\"\n", escape_toml(&self.image_scaling)));
+        // image_anchor: middle | top | bottom | left | right (cover crop / fit bars)
+        t.push_str(&format!("image_anchor = \"{}\"\n", escape_toml(&self.image_anchor)));
+        t
+    }
+
+    /// Write this config to ~/.config/blackwall/config.toml (temp + rename).
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = blackwall_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = config_path();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(tmp, path)
     }
 
     /// Write a default config.toml if none exists yet.
@@ -237,7 +343,11 @@ impl Config {
         }
         let mut text = String::new();
         text.push_str("# blackwall defaults\n");
-        text.push_str(&format!("wallpapers_dir = \"{}\"\n", Config::default().wallpapers_dir.display()));
+        // New installs start with no sources: the TUI Images section prompts
+        // for folders. (`wallpapers_dir` is intentionally NOT written — a fresh
+        // config must not trigger the legacy migration seed.)
+        text.push_str("image_dirs = [] # wallpaper source folders, scanned recursively by `blackwall tui`\n");
+        text.push_str("# legacy wallpapers_dir = \"~/Pictures/wallpapers\"\n");
         text.push_str("fps = 0 # software cap; 0 = compositor vsync\n");
         text.push_str("default_effect = \"aurora\" # shown on outputs without saved state\n");
         text.push_str("image_scaling = \"cover\" # cover | fit | stretch | tile\n");
@@ -328,5 +438,58 @@ mod tests {
         );
 
         assert_eq!(parse_assign("bogus"), None);
+    }
+
+    #[test]
+    fn image_dirs_array_roundtrip() {
+        let text = "image_dirs = [\"/pics/a\", \"/pics/b\"]\nfps = 60\nimage_scaling = \"fit\"\n";
+        let cfg = Config::from_text(text);
+        assert_eq!(cfg.image_dirs, vec![PathBuf::from("/pics/a"), PathBuf::from("/pics/b")]);
+        assert!(!cfg.migrated_from_legacy);
+
+        // to_text -> from_text keeps everything (escaping included).
+        let mut cfg2 = Config::default();
+        cfg2.image_dirs = vec!["/has \"quote\"".into(), "/plain dir".into()];
+        cfg2.fps = 30;
+        let back = Config::from_text(&cfg2.to_text());
+        assert_eq!(back.image_dirs, cfg2.image_dirs);
+        assert_eq!(back.fps, 30);
+
+        // Malformed array: key seen (no migration seed), list stays default-empty.
+        let bad = Config::from_text("image_dirs = not-an-array\n");
+        assert!(bad.image_dirs.is_empty());
+    }
+
+    #[test]
+    fn legacy_wallpapers_dir_migrates_once() {
+        // Legacy key present, no image_dirs -> seeded once + flag for callers.
+        let cfg = Config::from_text("wallpapers_dir = \"/legacy/pics\"\nfps = 0\n");
+        assert_eq!(cfg.image_dirs, vec![PathBuf::from("/legacy/pics")]);
+        assert!(cfg.migrated_from_legacy);
+
+        // After the TUI persists (save writes both keys), no re-seed on reload.
+        let persisted = cfg.to_text();
+        let again = Config::from_text(&persisted);
+        assert!(!again.migrated_from_legacy);
+        assert_eq!(again.image_dirs, vec![PathBuf::from("/legacy/pics")]);
+
+        // An explicit (empty) image_dirs list wins: no seeding over user intent.
+        let cleared = Config::from_text("wallpapers_dir = \"/legacy/pics\"\nimage_dirs = []\n");
+        assert!(cleared.image_dirs.is_empty());
+        assert!(!cleared.migrated_from_legacy);
+
+        // Neither key: plain defaults, nothing seeded (fresh installs start empty).
+        let fresh = Config::from_text("# just a comment\n");
+        assert!(fresh.image_dirs.is_empty());
+        assert!(!fresh.migrated_from_legacy);
+    }
+
+    #[test]
+    fn string_array_parser_shapes() {
+        assert_eq!(parse_string_array("[]"), Some(vec![]));
+        assert_eq!(parse_string_array("[ ]  # comment"), Some(vec![]));
+        assert_eq!(parse_string_array(r#"["a","b"]"#), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(parse_string_array("nope"), None);
+        assert_eq!(parse_string_array("\"unclosed\""), None);
     }
 }

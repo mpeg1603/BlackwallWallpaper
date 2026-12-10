@@ -103,8 +103,8 @@ OPTIONS:
                       Values map in order onto uniform slots p0.x..p1.w (max 8);
                       each effect ignores the slots it does not use, and unused
                       slots keep their defaults. Accepts negatives and decimals.
-                      Per-effect meaning/ranges: hover the Details panel sliders
-                      in `blackwall tui` — they are labeled per selected effect.
+                      Per-effect meaning/ranges: the labeled sliders on the params
+                      panel of `blackwall tui` (Tab from the effect list).
     --fps N           Cap this assignment's refresh at N frames per second."#
     ),
     (
@@ -193,17 +193,33 @@ OPTIONS:
         "tui",
         r#"blackwall tui [effect] — interactive picker with live preview
 
-Full-screen terminal UI. Optional initial effect id (default: aurora). Applies
-selections through the daemon, so start `blackwall daemon` first if you want changes
-to stick.
+Full-screen terminal UI with four sections: Effects, Images, Settings, Outputs.
+Optional initial effect id (default: aurora). Applies selections through the
+daemon, so start `blackwall daemon` first if you want changes to stick.
+
+SECTIONS:
+    Effects   Pick an effect and tune its parameters live.
+    Images    Wallpaper sources: folders you add once are remembered and scanned
+              recursively (png/jpg/jpeg/gif/webp/bmp). Each folder row applies a
+              slideshow; image rows apply that single wallpaper. Empty until you
+              add your first source with `-`.
+    Settings  Read-only overview: version, daemon status, config paths, source
+              counts, target output, FPS cap.
+    Outputs   Connected monitors and what each currently shows.
 
 KEYS:
-    Tab               Cycle focus: browser -> details/sliders -> output selector
+    Tab / Shift+Tab   Cycle focus: effect list -> param sliders -> images ->
+                      settings -> outputs (wraps around)
+    1 .. 4            Jump straight to a section (Effects/Images/Settings/Outputs)
     Up/Down or k/j    Navigate within the focused panel
-    e / w             Browser tab: Effects / Images (images = your wallpaper dir)
-    i                 Type a raw path for an image outside the wallpaper dir
-    Enter             Apply the selection to the selected output
-    Left/Right or h/l Adjust the highlighted effect parameter while in Details
+    Enter             Apply to the selected output: an effect, one image as
+                      wallpaper, or a source folder as a slideshow (30m dwell)
+    Left/Right or h/l Adjust the highlighted parameter while on the sliders panel
+    -                 Images: add a wallpaper source folder (~ expands; Del
+                      removes the selected source from the list only — files on
+                      disk are never touched)
+    i                 Images: apply an arbitrary path directly, with optional fit
+                      spec `<path> scaling[:anchor]` (e.g. ~/Pictures/w.png fit:top)
     o                 Cycle which output receives the next apply
     f                 Cycle the FPS cap used for applies
     r                 Refresh daemon status / current assignments
