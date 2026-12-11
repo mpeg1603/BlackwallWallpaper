@@ -5,8 +5,9 @@
 //! districts), rooflines varied with setbacks, slopes and rooftop clutter (AC
 //! blocks, water towers, construction cranes), saturated neon strips and glowing
 //! billboard panels riding the mid-ground walls, smog fog dissolving each layer
-//! toward a hot horizon glow, wet-street color pools on a STRAIGHT curb glimpsed
-//! between the foreground towers, faint drizzle and one slow searchlight stirring
+//! toward a hot horizon glow, a dark reflective street under a STRAIGHT curb with
+//! only a dim curb-hugging bleed and sparse light speckles (no red wash), faint
+//! drizzle and one slow searchlight stirring
 //! the haze. Purely procedural in normalized coords: works portrait -> ultrawide
 //! because every feature is hashed from world-space cells, never from screen
 //! position. Colors are authored display-referred and linearized on write
@@ -434,15 +435,22 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // ---------- wet street strip: calm rain-slick road ---------------------
-    // dark asphalt with wide soft gaussian light pools and vertical smear
-    // streaks that are pure 1D column noise (zero y-variation = perfectly
-    // stretched reflections) gated to sit beneath their own pool — no
-    // per-pixel sparkle anywhere in this band, so it reads as wet road.
-    // The curb is a CONSTANT y: the previous vnoise-wobbled boundary made every
-    // street feature (asphalt edge, curb glow, sheen band, pool falloff) trace an
-    // ugly horizontal wave through the tower bases — that artifact is gone.
+    // near-black asphalt wearing only two quiet reflection layers: a dim color
+    // bleed hugging the curb (city light spilled on wet pavement, pure 1D column
+    // noise = perfectly stretched vertical smear) and sparse hashed speckle dots
+    // standing in for skyline lights broken up by the road texture — the refs'
+    // pixel-reflection look. The curb is a CONSTANT y: the previous vnoise-wobbled
+    // boundary made every street feature trace an ugly horizontal wave through the
+    // tower bases — that artifact is gone.
+    // 2026-12 user fix ("ugly red layer at the bottom"): the old wide neon pools
+    // ran full palette saturation (neonPalette includes pure red) at gain 0.42
+    // with a decay too shallow for the band's 0.28-unit depth, so overlapping
+    // pools stacked into an opaque red slab across the whole foreground. The bleed
+    // now stays dim, decays steeply hugging the curb, and the dot field never draws
+    // a red family — the strip reads as dark reflective road with scattered lights.
     let gLine = -0.72;   // straight curb line
     if (p.y < gLine) {
+        let depth = gLine - p.y;                             // 0 at curb, grows toward viewer
         // base asphalt: dark and quiet, gently lighter toward the curb lip
         let up = smoothstep(gLine - 0.5, gLine, p.y); // 0 far below .. 1 at skyline edge
         col = mix(col, mix(vec3<f32>(0.014, 0.016, 0.028), vec3<f32>(0.030, 0.027, 0.042), up), 0.9);
@@ -465,21 +473,43 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 let fine = vnoise(vec2<f32>(p.x * 28.0, j * 3.3));
                 let streak = 0.45 + 0.40 * wob + 0.15 * fine;
 
-                // pools are brightest at the curb and fade toward the viewer —
-                // light spill on road receding away from the skyline; steeper
-                // decay keeps light hugging the curb so asphalt below reads clean
-                let fall = exp(-(gLine - p.y) * mix(3.0, 4.4, hj1));
+                // the bleed hugs the curb and is gone by mid-band — light spill on
+                // road receding away from the skyline (a shallow decay stretched it
+                // into a continuous wash across the strip, hence this steepness)
+                let fall = exp(-depth * mix(6.5, 9.5, hj1));
 
                 glowSum += neonPalette(fract(hj1 * 4.1 + j * 0.31)) * poolMask * streak * fall;
             }
-            col += glowSum * 0.42 * mix(0.35, 1.0, poolA);
+            // low gain: even overlapping pure-red pools peak at a dim wine tone,
+            // never an opaque slab (ref 5's field stays near-black with dark lights)
+            col += glowSum * 0.16 * mix(0.35, 1.0, poolA);
 
             // one broad wet sheen under the curb (soft band, not sin-stripes)
             col += vec3<f32>(0.10, 0.10, 0.12) * exp(-abs(p.y - gLine + 0.06) * 9.0) * 0.45;
         }
 
+        // ----- sparse reflection speckles across the whole band ---------------
+        // hashed cell grid, ~10% of cells light as a dim dot in one of the
+        // skyline's hue families (mostly sodium gold, rare cyan/magenta accents —
+        // no red family here so the field can never wash warm-red). Static hash:
+        // identical at every timestamp and motion setting, keeps the road calm.
+        let cg = vec2<f32>(p.x * 30.0, p.y * 46.0);
+        let cci = floor(cg);
+        let hd = hash12(cci + vec2<f32>(57.3, 91.7));
+        if (hd < 0.10) {
+            let hh = hash12(cci * 1.37 + vec2<f32>(8.1, 3.9));
+            var dcol = vec3<f32>(1.00, 0.62, 0.30);                 // sodium gold
+            if (hh > 0.80) { dcol = vec3<f32>(0.35, 0.85, 1.00); }  // cyan accent
+            if (hh > 0.94) { dcol = vec3<f32>(0.95, 0.40, 0.75); }  // magenta accent
+            let cf = fract(cg) - 0.5;
+            let dm = smoothstep(0.30, 0.16, max(abs(cf.x), abs(cf.y)));
+            let hb = hash12(cci * 2.11 + vec2<f32>(4.7, 9.3));
+            let dAmp = mix(0.10, 0.30, hb) * exp(-depth * 2.2) * mix(0.3, 1.0, poolA);
+            col += dcol * dm * dAmp;
+        }
+
         // curb lip: faint warm line where the tower bases meet the road
-        col += vec3<f32>(0.12, 0.08, 0.07) * exp(-abs(p.y - gLine) * 14.0);
+        col += vec3<f32>(0.10, 0.068, 0.058) * exp(-abs(p.y - gLine) * 14.0);
     }
 
     // ---------- one slow searchlight stirring the smog ---------------------
