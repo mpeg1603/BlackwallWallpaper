@@ -58,14 +58,26 @@ fn ember_col(life: f32) -> vec3<f32> {
     return c;
 }
 
-// Lateral drift: a smooth turbulent flow field, coherent across neighbouring columns
-// (streamlines!) so the whole plume snakes together and individual sparks follow
-// gently curving paths; amplitude grows with altitude as thermals shear the column.
-fn flow_x(hx: f32, L: f32, t: f32, turb: f32) -> f32 {
-    let lc = clamp(L, 0.0, 1.2);
-    let w1 = vnoise(vec2<f32>(hx * 2.1 + 3.1, lc * 1.4 - t * (0.20 + 0.18 * turb)));
-    let w2 = vnoise(vec2<f32>(hx * 4.9 - 5.2, lc * 3.2 - t * 0.5));
-    return (w1 - 0.5 + (w2 - 0.5) * 0.35) * turb * (0.10 + 0.34 * lc);
+// Lateral sway field — the plume rides slow convective air currents. Crucially it is
+// evaluated in *world space* (x AND y), not per-spark life phase: two positions close
+// together on screen always get nearly the same displacement, so trail heads and tails,
+// neighbouring columns and glow halos all bend along shared streamlines. That spatial
+// coherence is what keeps the candidate-column query windows in fs_main from ever
+// culling a live spark mid-glow (the old life-phase-anchored field desynchronised the
+// warp anchor from actual particle displacement and cut sparks off along moving
+// straight boundaries). Amplitude grows with altitude — thermals shear harder away from
+// the fire — while structures drift slowly upward, so motion reads as buoyant convection:
+// a dominant rise plus gentle lateral wobble, continuous in time.
+fn sway_x(x: f32, y: f32, t: f32, turb: f32) -> f32 {
+    let h = clamp((y - BED_Y) / (TOP_Y - BED_Y), 0.0, 1.0); // 0 at the bed, 1 aloft
+    let drift = t * (0.24 + 0.16 * turb);                   // slow upward convection scroll
+    let w1 = vnoise(vec2<f32>(x * 1.55 + 3.7, y * 1.02 - drift));
+    let w2 = vnoise(vec2<f32>(x * 3.10 - 1.9, y * 1.94 - drift * 1.6) + vec2<f32>(8.2, 5.1));
+    let wiggle = ((w1 - 0.5) + 0.38 * (w2 - 0.5)) * turb * (0.06 + 0.30 * h);
+    // deterministic plume divergence: thermals fan gently outward with altitude, giving
+    // every streamline the reference's widening-cone shape on top of the turbulent wiggle
+    let fan = x * 0.24 * h * h;
+    return wiggle + fan;
 }
 
 // Height of a spark at life L (per-spark easing: some accelerate, some drift lazily).
@@ -73,17 +85,19 @@ fn ember_y(ez: f32, L: f32) -> f32 {
     return mix(BED_Y, TOP_Y, pow(clamp(L, 0.0, 1.3), ez));
 }
 
-// Full lateral position of a spark: home column + flow + bounded per-spark jitter.
-fn ember_x(hx: f32, jx: f32, L: f32, t: f32, turb: f32) -> f32 {
-    return hx + jx + flow_x(hx, L, t, turb);
+// Full position of a spark: home column + bounded jitter, displaced by the coherent sway
+// field sampled at its own current altitude — a smooth, gently curving trajectory.
+fn ember_pos(hx: f32, jx: f32, ez: f32, L: f32, t: f32, turb: f32) -> vec2<f32> {
+    let y = ember_y(ez, L);
+    return vec2<f32>(hx + jx + sway_x(hx + jx, y, t, turb), y);
 }
 
 // Plume density envelope: gaussian around the source, half-width widening with life —
 // narrow and dense near the fire, fanning out gently up-frame like a cone.
 fn plume_env(lane_x: f32, L: f32) -> f32 {
-    let hw = mix(0.30, 1.15, pow(clamp(L, 0.0, 1.0), 1.2));
+    let hw = mix(0.34, 1.30, pow(clamp(L, 0.0, 1.0), 1.15));
     let dc = lane_x / hw;
-    return exp(-dc * dc * 3.0);
+    return exp(-dc * dc * 4.2);
 }
 
 @fragment
@@ -113,15 +127,17 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // ---- fine grain field: many tiny sparks, heavily skewed brightness/size ----
     var sum = vec3<f32>(0.0);
-    let GA = max(dens * 0.5, 4.0);           // candidate columns per world unit
+    let GA = max(dens * 0.75, 4.0);           // candidate columns per world unit
     let lane_w = 1.0 / GA;
-    // Anchor the column search in unflowed coordinates so the query window follows
-    // the plume's meander (the flow is smooth ⇒ neighbours shift together).
-    let warpA = flow_x(p.x, 0.7, t, turb);
-    for (var li = -3; li <= 3; li++) {       // wide enough to catch sheared sparks
+    // Anchor the column search at the pixel's OWN screen position: sway is coherent in
+    // world space, so particles whose glow reaches this pixel have home columns within a
+    // couple of lanes of (p.x - warpA). The +-4 window then provably contains every live
+    // candidate — sparks and their halos are never clipped by the search grid.
+    let warpA = sway_x(p.x, p.y, t, turb);
+    for (var li = -4; li <= 4; li++) {       // jitter(±1.2) + halo extent + shear margin
         let col_id = floor((p.x - warpA) * GA) + f32(li);
         // a few stable "stray" columns carry wind-blown sparks high up, off-cone
-        let stray = step(0.90, sh(col_id, 5.0, 0.4)) * 0.14;
+        let stray = step(0.94, sh(col_id, 5.0, 0.4)) * 0.10;
         for (var ei = 0; ei < 3; ei++) {
             let fe = f32(ei);
             if (sh(col_id, fe, 0.13) > clamp(0.12 + dens / 96.0 * 0.85, 0.05, 0.95)) { continue; }
@@ -142,8 +158,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let pulse = exp(-pow((cyc - pop_ph) / 0.07, 2.0)) * is_pop;
             let popkill = 1.0 - is_pop * smoothstep(pop_ph + 0.04, pop_ph + 0.32, cyc);
 
-            // ignite fast; fade out over a per-spark window (some linger, then die)
-            let die_at = mix(0.50, 0.88, sh(col_id, fe, 9.1));
+            // ignite fast; fade out over a per-spark window (some linger, then die).
+            // Most grains die in the lower/middle frame so density thins with altitude —
+            // only rare strays carry faint sparks to the very top, like ref photos.
+            let die_at = mix(0.46, 0.85, sh(col_id, fe, 9.1));
             let fend = die_at + (1.0 - die_at) * 0.75;
             let amax = smoothstep(0.0, 0.045, cyc)
                      * (1.0 - smoothstep(die_at, fend, cyc))
@@ -152,15 +170,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             // bounded per-spark jitter breaks the column grid without leaving the query window
             let lane_x = (col_id + 0.5) / GA;
             let jx = (sh(col_id, fe, 10.3) - 0.5) * lane_w * 2.4;
-            let ez = mix(0.85, 1.30, sh(col_id, fe, 25.7));   // rise easing: acceleration variety
-            let ey = ember_y(ez, cyc);
-            let ex = ember_x(lane_x, jx, cyc, t, turb);
+            // easing > 1: sparks spend more life low over the fire and coast higher up —
+            // dense bright cluster near the source, sparse embers aloft (campfire convection).
+            let ez = mix(0.95, 1.45, sh(col_id, fe, 25.7));   // rise easing: acceleration variety
+            let pos = ember_pos(lane_x, jx, ez, cyc, t, turb);
 
             // envelope keeps the base narrow and dense; strays only appear up high
-            let env = plume_env(ex, cyc) + stray * smoothstep(0.15, 0.6, cyc);
+            let env = plume_env(pos.x, cyc) + stray * smoothstep(0.15, 0.6, cyc);
 
             let fl = 0.70 + 0.30 * sin(t * mix(7.0, 15.0, sh(col_id, fe, 11.9)) + sh(col_id, fe, 13.7) * 40.0);
-            let d = length(vec2<f32>(p.x - ex, p.y - ey));
+            let d = length(vec2<f32>(p.x - pos.x, p.y - pos.y));
             let q = d / rad;
             var amt = exp(-q * q);                                   // tight core
             amt += exp(-d / (rad * 4.0)) * 0.05 * smoothstep(0.9, 2.0, bg);   // halo: bright sparks only
@@ -171,27 +190,30 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // ---- filament streaks: rare long wiggly light-trails (long-exposure quality) ----
     let GB = max(GA * 0.40, 2.0);           // coarser columns than the grain field
-    for (var li = -3; li <= 3; li++) {
+    for (var li = -4; li <= 4; li++) {      // same coherent-anchor window as the grains
         let bid = floor((p.x - warpA) * GB) + f32(li);
         let bw = 1.0 / GB;
-        let bstray = step(0.92, sh(bid, 6.0, 0.7)) * 0.12;
-        for (var ei = 0; ei < 2; ei++) {
+        let bstray = step(0.95, sh(bid, 6.0, 0.7)) * 0.08;
+        for (var ei = 0; ei < 3; ei++) {
             let fe = f32(ei);
-            if (sh(bid, fe, 0.31) > clamp(dens / 96.0 * 1.1, 0.05, 0.8)) { continue; }
+            if (sh(bid, fe, 0.31) > clamp(dens / 96.0 * 2.2, 0.05, 0.9)) { continue; }
 
             let rate = rise * mix(0.50, 1.20, sh(bid, fe, 1.9)) * 0.14;
             let cyc = fract(t * rate + sh(bid, fe, 3.3));
 
-            // trail length heavily skewed: many stubs, a few long curving filaments
-            let dl = trail * mix(0.02, 0.30, pow(sh(bid, fe, 4.7), 4.0));
+            // trail length moderately skewed: plenty of medium streaks plus a few long
+            // curving filaments (long-exposure quality), like the reference plumes
+            let dl = trail * mix(0.04, 0.30, pow(sh(bid, fe, 4.7), 2.6));
             let Lb = max(cyc - dl, 0.0);
 
             let lane_x = (bid + 0.5) / GB;
             let jx = (sh(bid, fe, 10.9) - 0.5) * bw * 2.0;
-            let ez = mix(0.85, 1.30, sh(bid, fe, 26.3));
-            // capsule from head (current position) back along the streamline:
-            let a = vec2<f32>(ember_x(lane_x, jx, cyc, t, turb), ember_y(ez, cyc));
-            let b = vec2<f32>(ember_x(lane_x, jx, Lb, t, turb), ember_y(ez, Lb));
+            let ez = mix(0.95, 1.45, sh(bid, fe, 26.3));
+            // capsule from head (current position) back along the streamline: both ends
+            // sample the same world-space sway at their own altitude, so the trail curves
+            // gently like a real ember swept by air currents instead of drawing a ruler line.
+            let a = ember_pos(lane_x, jx, ez, cyc, t, turb);
+            let b = ember_pos(lane_x, jx, ez, Lb, t, turb);
             let ab = b - a;
             let ll = max(dot(ab, ab), 1e-6);
             let sp = clamp(dot(p - a, ab) / ll, 0.0, 1.0);
@@ -205,14 +227,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let bs = mix(0.55, 2.1, pow(sh(bid, fe, 8.3), 3.0));
             let flb = 0.80 + 0.20 * sin(t * mix(4.0, 9.0, sh(bid, fe, 9.7)) + sh(bid, fe, 14.3) * 40.0);
 
-            // streaks live long and fade slowly near the end of their climb
-            let die_at = mix(0.52, 0.90, sh(bid, fe, 12.1));
+            // streaks live long — many reach high into the plume before cooling out
+            let die_at = mix(0.60, 0.94, sh(bid, fe, 12.1));
             let fend2 = die_at + (1.0 - die_at) * 0.7;
             let amaxb = smoothstep(0.0, 0.06, cyc) * (1.0 - smoothstep(die_at, fend2, cyc));
 
             let envb = plume_env(a.x, cyc) + bstray * smoothstep(0.2, 0.7, cyc);
-            // taper toward the tail: head is the hot end of the filament
-            amt *= mix(1.0, 0.28, sp);
+            // taper toward the tail and reach exactly zero at the capsule end: the old
+            // mix(1.0, 0.28, sp) left a blunt bright stub where every trail was sliced
+            // off mid-air — now streaks cool away to nothing like real long exposures.
+            amt *= (1.0 - smoothstep(0.35, 1.0, sp)) * mix(1.0, 0.45, sp);
 
             sum += ember_col(cyc) * amt * envb * bs * flb * amaxb;
         }
