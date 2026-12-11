@@ -107,7 +107,7 @@ fn spawn_slideshow(
             }
             idx = (idx + 1) % files.len();
             let path = &files[idx];
-            eprintln!("[blackwall] slideshow '{name}' -> {}", path.display());
+            crate::logln!("[blackwall] slideshow '{name}' -> {}", path.display());
             if tx.send(LiveCmd::SetImage(SetImageData::plain(path.display().to_string()))).is_err() {
                 return; // worker gone
             }
@@ -169,7 +169,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
         let (content, start_params, desc) = match &assignment {
             Assignment::Effect { id, params } => {
                 if crate::effects::get(id).is_none() {
-                    eprintln!(
+                    crate::logln!(
                         "[blackwall] state for '{name}' references unknown effect '{id}' — using '{}'",
                         cfg.default_effect
                     );
@@ -197,7 +197,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
             Assignment::Folder { dir, interval_secs } => {
                 let files = scan_images(dir);
                 if files.is_empty() {
-                    eprintln!(
+                    crate::logln!(
                         "[blackwall] folder '{}' has no images for '{name}' — using '{}'",
                         dir.display(),
                         cfg.default_effect
@@ -246,11 +246,11 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
             };
 
             match crate::sinks::wayland::run(&ctx2, &rcfg, &mut uniforms, detector, rx) {
-                Ok(()) => eprintln!("[blackwall] worker '{name2}' exited cleanly"),
-                Err(e) => eprintln!("[blackwall] worker '{name2}' failed: {e}"),
+                Ok(()) => crate::logln!("[blackwall] worker '{name2}' exited cleanly"),
+                Err(e) => crate::logln!("[blackwall] worker '{name2}' failed: {e}"),
             }
         });
-        eprintln!("[blackwall] worker '{name}' started ({w}x{h}, {desc})");
+        crate::logln!("[blackwall] worker '{name}' started ({w}x{h}, {desc})");
     }
 
     if workers.is_empty() {
@@ -270,7 +270,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     }
     let listener = std::os::unix::net::UnixListener::bind(&sock)
         .map_err(|e| EngineError(format!("socket bind failed ({}): {e}", sock.display())))?;
-    eprintln!("[blackwall] daemon listening on {}", sock.display());
+    crate::logln!("[blackwall] daemon listening on {}", sock.display());
 
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
@@ -280,7 +280,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
         let slide_clock2 = Arc::clone(&slide_clock);
         std::thread::spawn(move || {
             if let Err(e) = serve_conn(stream, &workers, &state, &slide_gens2, &slide_clock2) {
-                eprintln!("[blackwall] client error: {e}");
+                crate::logln!("[blackwall] client error: {e}");
             }
         });
     }
