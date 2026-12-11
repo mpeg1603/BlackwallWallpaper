@@ -1,25 +1,19 @@
-//! RETROWAVE — classic synthwave outrun scene, v7.
+//! RETROWAVE — classic synthwave outrun scene, v9.
 //! Horizon sits mid-screen; a dense neon grid runs to the vanishing point beneath
-//! LOW-POLY WIREFRAME MOUNTAINS: an explicit screen-space triangulated mesh of
-//! jagged triangular peaks (flat near-black faces + crisp neon-blue edges), sitting
-//! exactly on the horizon in front of the banded sun — matching retro refs, NOT
-//! rolling noise hills. Sky gradient, starfield and subtle CRT treatment on top.
-//! Fully procedural, normalized coordinates only (resolution/ratio agnostic).
+//! LOW-POLY WIREFRAME MOUNTAINS rebuilt FROM SCRATCH as true 3D geometry: a coarse
+//! heightfield of stretched LINEAR cones (straight ridge rays => pyramid peaks with
+//! straight silhouette edges) is ray-marched per pixel through the SAME pinhole camera
+//! the floor grid implies, and the hit resolves to a cell of a watertight triangulated
+//! XZ lattice whose wireframe is drawn from the triangle's PROJECTED 3D edges in screen
+//! space — coherent mesh, true perspective convergence with the grid, mountains occlude
+//! sun/stars. Sky gradient, starfield and subtle CRT treatment on top. Fully procedural,
+//! normalized coordinates only (resolution/ratio agnostic).
 //! v5: "Sky darkness" scales ONLY the gradient backdrop — stars/sun keep full
 //! brightness; each has its own toggle param (hard threshold 0.5).
-//! v6: (reverted) raymarched heightfield mountains.
-//! v7: mountains rebuilt as an explicit triangle-mesh silhouette: hashed peak
-//! apexes form a jagged zigzag ridge; each inter-peak column is triangulated with
-//! parity-split diagonals + a mid contour line, edges drawn as analytic segment
-//! distances (constant-width AA core + glow) clipped to the silhouette. Static
-//! geometry; animation lives in grid scroll / sun bands / star twinkle.
-//! v8: density pass against ref 1.jpg — peak cell spacing cut ~2.6x (MTN_CELL
-//! 0.31 -> 0.12) so a 16:9 frame carries ~30 apex columns instead of ~11; every
-//! column now rides a per-cell FILLER floor (small but distinct triangles, the
-//! ridge never flattens into long shallow spans), power-law main peaks gated by
-//! cluster + massing envelopes give tall/mid/small variety, and height
-//! multipliers rose ~15-20% => one continuous interlocking jagged skyline from
-//! edge to edge with no pure-sky gaps above the horizon.
+//! v6/v7/v8 history: three rejected mountain attempts (raymarched smooth blobs with
+//! world-lattice staircase artifacts; screen-space per-column spike triangulation that
+//! read as "needles with random lines"). All of that code is deleted; only the sky /
+//! sun / grid paths it sat between survive.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "retrowave",
@@ -69,61 +63,100 @@ fn grid_line(v: f32, w: f32) -> f32 {
     return clamp(1.0 - dd / (fwidth(v) * w + 1e-4), 0.0, 1.0);
 }
 
-// ---------- low-poly wireframe mountains (explicit screen-space triangulation) ----------
-// Ref look: distinct jagged TRIANGULAR peaks — straight-edged silhouettes of flat black
-// faces outlined in neon blue — sitting exactly on the grid horizon in front of the sun.
-// Construction (all in normalized q space, +y up):
-//   * Peak apexes A_k live one per column cell (spacing MTN_CELL), x-jittered; each
-//     height stacks a per-cell filler floor under a power-law main peak gated by two
-//     noise envelopes => dense clusters of small/mid/tall triangular peaks in varied
-//     regions, never flat saddles. The ridge polyline through the apexes IS the
-//     jagged silhouette (continuous edge-to-edge; every column contributes a triangle).
-//   * Each inter-apex column is an explicit quad (A_k, A_k+1 above; base points Cb at
-//     the horizon below) split by a parity-chosen diagonal => irregular triangles that
-//     share vertices with neighbours (no cracks). A mid-height contour node Q_k per
-//     spine adds one crossing line, subdividing the big triangles like the refs.
-//   * Every edge is evaluated as an analytic point-to-segment distance; pixels take
-//     the min over a local window => constant-width AA wireframe with neon glow,
-//     hard-clipped by the silhouette mask (edges terminate exactly on the ridge).
-// Faces stay flat near-black; a few columns get the refs' subtle dark-teal facet tint.
+// ---------- LOW-POLY WIREFRAME MOUNTAINS — true 3D pipeline (rebuilt from scratch) ----------
+// The grid branch already implies a pinhole camera: eye CAM_H above the ground plane,
+// looking down +Z with focal length 1 in normalized units. A world point P therefore
+// projects to    q(P) = ( P.x/P.z , hor + (P.y - CAM_H)/P.z ),
+// the exact inverse of the grid's own depth mapping z = CAM_H/(hor - q.y): mountain
+// wireframe converges on the SAME vanishing point as the pink floor by construction.
+//
+// Geometry: a coarse heightfield H(X,Z) = max over stretched LINEAR cones — linear cone
+// falloff makes every ridge ray and silhouette segment STRAIGHT (pyramid peaks, never
+// needles or noise mounds), lightly modulated by low-frequency noise for facet variety.
+// Peaks are authored as screen-space apparent heights A at their own depth cz: world apex
+// h = CAM_H + A*mk*cz puts the tip at exactly hor + A*mk on screen — art-directed, but
+// fully 3D-consistent. The range stands on the ground plane between Z~16 and Z~60, just
+// beyond where the grid resolves, so its base sits on the horizon glow line.
+// Wireframe: the surface is overlaid with a regular XZ lattice (cell MTN_S x MTN_SZ)
+// split by hashed diagonals — watertight, crack-free, every wire segment IS an edge of
+// the triangle containing the pixel. Per pixel: march the camera ray for the first
+// terrain hit, resolve the cell analytically from the hit (X,Z), then measure distances
+// to that triangle's three PROJECTED edges in screen space with fwidth AA. Wires can
+// only ever come from projected 3D positions — march-depth/ray-space artifacts are
+// structurally impossible.
 
-const MTN_CELL: f32 = 0.10;   // horizontal spacing between peak apexes (q-x units); v8 density pass (was 0.31)
+const CAM_H: f32 = 0.42;    // eye height above the ground plane — shared with grid mapping
+const MTN_ZNEAR: f32 = 16.0; // nearest mountain depth (march start)
+const MTN_ZFAR: f32 = 62.0;  // furthest marched depth
 
-fn hv(k: f32, salt: f32) -> f32 {
-    return hash12(vec2<f32>(k * 1.97 + salt * 19.31, salt * 7.13 - k * 0.61));
+fn proj(P: vec3<f32>, hor: f32) -> vec2<f32> {
+    return vec2<f32>(P.x / P.z, hor + (P.y - CAM_H) / P.z);
+}
+
+// Peak table: xy = footprint center (X,Z), zw = footprint radii (SX,SZ).
+const NP: u32 = 14u;
+const PKF: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
+    vec4<f32>(-72.0, 46.0, 40.0, 13.0),  // far-left mega skirt (edge-to-edge coverage)
+    vec4<f32>(-42.0, 37.0, 12.0,  9.0),
+    vec4<f32>(-28.0, 28.0,  9.0,  8.0),  // tall left pyramid (tight footprint => sharp)
+    vec4<f32>(-16.0, 34.0,  8.0,  7.0),
+    vec4<f32>( -7.0, 26.0,  7.5,  7.0),
+    vec4<f32>(  3.0, 30.0,  8.5,  8.0),  // center giant (overlaps the sun like the ref)
+    vec4<f32>( 13.0, 27.0,  7.5,  7.0),
+    vec4<f32>( 25.0, 35.0,  9.5,  8.0),
+    vec4<f32>( 39.0, 30.0, 10.0,  8.5),  // tall right pyramid
+    vec4<f32>( 70.0, 45.0, 38.0, 13.0),  // far-right mega skirt
+    vec4<f32>(-50.0, 31.0,  9.0,  8.0),
+    vec4<f32>(-21.0, 42.0, 10.0,  8.0),  // back-row fillers (depth layering => crossing ridges)
+    vec4<f32>(  8.0, 42.0,  9.5,  8.0),
+    vec4<f32>( 33.0, 44.0, 10.0,  8.0)
+);
+// Per-peak apparent apex height A above the horizon (screen-space art direction).
+const PKA: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
+    vec4<f32>(0.17, 0.0, 0.0, 0.0), vec4<f32>(0.30, 0.0, 0.0, 0.0),
+    vec4<f32>(0.55, 0.0, 0.0, 0.0), vec4<f32>(0.34, 0.0, 0.0, 0.0),
+    vec4<f32>(0.47, 0.0, 0.0, 0.0), vec4<f32>(0.58, 0.0, 0.0, 0.0),
+    vec4<f32>(0.44, 0.0, 0.0, 0.0), vec4<f32>(0.38, 0.0, 0.0, 0.0),
+    vec4<f32>(0.50, 0.0, 0.0, 0.0), vec4<f32>(0.17, 0.0, 0.0, 0.0),
+    vec4<f32>(0.20, 0.0, 0.0, 0.0), vec4<f32>(0.24, 0.0, 0.0, 0.0),
+    vec4<f32>(0.26, 0.0, 0.0, 0.0), vec4<f32>(0.22, 0.0, 0.0, 0.0)
+);
+
+// Terrain height at world (X,Z): max of linear cones + gentle low-frequency modulation.
+fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
+    var h = 0.0;
+    for (var k = 0u; k < NP; k = k + 1u) {
+        let f = PKF[k];
+        let dx = (xz.x - f.x) / f.z;
+        let dz = (xz.y - f.y) / f.w;
+        let r = sqrt(dx * dx + dz * dz);
+        let apex = CAM_H + PKA[k].x * mk * f.y;   // world height of this peak's tip
+        h = max(h, apex * max(0.0, 1.0 - r));     // LINEAR falloff => straight ridge rays
+    }
+    // Low-frequency modulation only: breaks perfect cones into facets without rounding
+    // ridges or turning the silhouette into noise bumps. Kept subtle — the refs' faces
+    // are crisp planar facets, not lumpy domes.
+    let n = vnoise(xz * 0.17 + vec2<f32>(3.7, 9.1)) - 0.5;
+    h *= 1.0 + 0.20 * n;
+    h += 0.16 * (vnoise(xz * 0.55) - 0.5) * clamp(h * 0.5, 0.0, 1.0);
+    return max(h, 0.0);
+}
+
+// Wireframe lattice: regular XZ grid over the whole band; MTN_SZ > MTN_S gives the
+// refs' horizontally-elongated triangles. Cell lookup is exact O(1) (no vertex jitter).
+const MTN_S: f32 = 2.7;
+const MTN_SZ: f32 = 4.1;
+
+fn lat_v(i: f32, j: f32, mk: f32) -> vec3<f32> {
+    let x = i * MTN_S;
+    let z = j * MTN_SZ;
+    return vec3<f32>(x, terrain_h(vec2<f32>(x, z), mk), z);
 }
 
 fn seg_d(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let ab = b - a;
     let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
     return length(p - (a + ab * t));
-}
-
-// Peak apex for column k: x jitters within its cell; height stacks a per-cell FILLER
-// floor (so every column reads as a small distinct triangle and the skyline never
-// flattens) under a power-law main peak gated by two envelopes — `env` clusters tall
-// peaks, `env2` masses whole regions small-vs-tall like ref 1.jpg's varying zones.
-fn mtn_apex(k: f32, hor: f32, mk: f32) -> vec2<f32> {
-    let x = (k + 0.5 + (hv(k, 1.0) - 0.5) * 0.70) * MTN_CELL;
-    let env  = vnoise(vec2<f32>(k * 0.55 + 9.2, 4.7));        // main-peak cluster envelope 0..1
-    let env2 = vnoise(vec2<f32>(k * 0.13 + 2.8, 6.3));        // slow massing: broad small-vs-tall regions
-    let fill = mk * (0.075 + 0.085 * hv(k, 9.0));             // per-cell filler floor => visible small triangles
-    let t = pow(hv(k, 2.0), 1.30) * mix(0.42, 1.0, env) * mix(0.60, 1.0, env2);
-    return vec2<f32>(x, hor + fill + mk * 0.56 * t);
-}
-
-// Base point under column k (rides the horizon; slight x jitter tilts the spines).
-fn mtn_base(k: f32) -> vec2<f32> {
-    return vec2<f32>((k + 0.5 + (hv(k, 4.0) - 0.5) * 1.10) * MTN_CELL, 0.0); // .y filled by caller
-}
-
-// Mid-contour node on spine k at 42-72% of ITS OWN column height with x jitter —
-// proportional so it always stays under the ridge, even over short filler peaks.
-fn mtn_node(k: f32, hor: f32, mk: f32) -> vec2<f32> {
-    let a = mtn_apex(k, hor, mk);
-    let c = mtn_base(k);
-    return vec2<f32>(mix(a.x, c.x, 0.5 + (hv(k, 6.0) - 0.5) * 0.5),
-                     mix(hor, a.y, 0.42 + 0.30 * hv(k, 7.0)));
 }
 
 @fragment
@@ -190,76 +223,113 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             col = mix(col, mix(grad_col * pulse, vec3<f32>(0.40, 0.06, 0.22), is_gap), in_disc);
         }
 
-        // ---- Low-poly wireframe mountains (explicit triangulation; see header) ----
-        let ic = floor(q.x / MTN_CELL);          // cell column containing this pixel
-        let a0 = mtn_apex(ic - 1.0, hor, mk);
-        let a1 = mtn_apex(ic,       hor, mk);
-        let a2 = mtn_apex(ic + 1.0, hor, mk);
-
-        // Ridge silhouette under this pixel: linear interp along the bracketing apex pair.
-        let use_left = step(q.x, a1.x);
-        let f01 = (q.x - a0.x) / max(a1.x - a0.x, 1e-4);
-        let f12 = (q.x - a1.x) / max(a2.x - a1.x, 1e-4);
-        let y_ridge = mix(mix(a1.y, a2.y, clamp(f12, 0.0, 1.0)),
-                          mix(a0.y, a1.y, clamp(f01, 0.0, 1.0)), use_left);
-
-        // Base points on the horizon line (y = hor) for spines/diagonals of columns ic-1..ic+1.
-        let c_1 = vec2<f32>(mtn_base(ic - 1.0).x, hor);
-        let c0 = vec2<f32>(mtn_base(ic).x,       hor);
-        let c1 = vec2<f32>(mtn_base(ic + 1.0).x, hor);
-
-        // Mid-contour nodes for the crossing polyline (columns ic-2..ic).
-        let q_2 = mtn_node(ic - 2.0, hor, mk);
-        let q_1 = mtn_node(ic - 1.0, hor, mk);
-        let q0 = mtn_node(ic,       hor, mk);
-
-        // Triangle edges near this pixel: ridge segments, apex spines (A_k -> Cb_k),
-        // parity-split diagonals per column, and the mid contour Q_{k-1} -> Q_k.
-        var d_min = 1.0e4;
-        // Ridge: A_{ic-1}->A_ic , A_ic->A_{ic+1}   (the bracketed one lies on the silhouette)
-        d_min = min(d_min, seg_d(q, a0, a1));
-        d_min = min(d_min, seg_d(q, a1, a2));
-        // Spines: straight-ish drops from each apex to its base point.
-        d_min = min(d_min, seg_d(q, a0, c_1));
-        d_min = min(d_min, seg_d(q, a1, c0));
-        d_min = min(d_min, seg_d(q, a2, c1));
-        // Parity diagonals: even columns split A_k -> Cb_{k+1}, odd columns A_{k+1} -> Cb_k.
-        let par_1 = step(0.5, fract((ic - 1.0) * 0.5));
-        let par0 = step(0.5, fract(ic * 0.5));
-        d_min = min(d_min, seg_d(q, mix(a2, a0, par_1), mix(c0, c_1, par_1))); // column ic-1
-        d_min = min(d_min, seg_d(q, mix(a0, a2, par0),  mix(c1, c0, par0)));   // column ic
-        // Mid contour polyline through the nodes.
-        d_min = min(d_min, seg_d(q, q_2, q_1));
-        d_min = min(d_min, seg_d(q, q_1, q0));
-
-        // Silhouette mask: opaque inside (q.y <= ridge), AA at the ridge edge only;
-        // below the horizon we're in the ground branch anyway, so the base is hard.
-        let raa = max(fwidth(y_ridge) * 1.25, 1e-4);
-        let mtn_alpha = 1.0 - smoothstep(y_ridge - raa, y_ridge + raa, q.y);
-
-        // Flat face fill: near-black; occasional dark-teal facet tint like the refs.
-        var fill = vec3<f32>(0.006, 0.007, 0.016);
-        let layer_bit = step(mtn_node(ic, hor, mk).y * 0.5 + hor * 0.5, q.y); // crude upper/lower split
-        let face_h = hv(ic * 2.0 + layer_bit + use_left, 12.0);
-        if (face_h > 0.74) { fill += vec3<f32>(0.010, 0.085, 0.095); }
-
-        // Wireframe: constant-screen-width AA core + neon glow falloff.
+        // ---- 3D low-poly wireframe mountains (pipeline notes above) ----
         let ppu = u.resolution.y * 0.5;               // pixels per normalized unit
-        let d_px = d_min * ppu;
-        let r_px = max(1.25, u.resolution.y * 0.0016); // core half-width in px (scales with res)
-        let aa = max(fwidth(d_px), 0.35);
-        let core = 1.0 - smoothstep(r_px - aa, r_px + aa, d_px);
-        let glow = exp(-d_px * d_px / (r_px * r_px * 10.0)) * 0.42;
+        let slope = q.y - hor;                        // > 0 everywhere in the sky branch
 
-        var mtn_col = fill;
-        mtn_col += WIRE_BLUE * (core * 1.35 + glow * 0.55);
+        // March the camera ray P(u) = (u*q.x, CAM_H + u*slope, u), u = forward depth.
+        // Track gmax = max over samples of (terrain - ray altitude)/u: positive => the
+        // ray pierces solid ground (mountain pixel; ~0 at the silhouette), negative =>
+        // it clears everything by that projected amount (drives edge AA + ridge halo).
+        let ceil_h = CAM_H + 26.0 * min(mk, 2.0);     // above every possible peak tip
+        let u_end = min((ceil_h - CAM_H) / max(slope, 1e-4), MTN_ZFAR);
+        var hu = -1.0;                                // forward depth of first surface hit
+        var gmax = -1.0e4;
+        if (u_end > MTN_ZNEAR) {
+            let du = (MTN_ZFAR - MTN_ZNEAR) / 28.0;
+            var ub = MTN_ZNEAR;                       // last sample still above ground
+            var u = MTN_ZNEAR;
+            loop {
+                if (u > u_end) { break; }
+                let alt = CAM_H + u * slope;          // ray altitude at depth u
+                let hgt = terrain_h(vec2<f32>(u * q.x, u), mk);
+                gmax = max(gmax, (hgt - alt) / max(u, 1.0));
+                if (alt - hgt < 0.0) {                // first crossing — bisect it precisely
+                    var la = ub;
+                    var lb = u;
+                    for (var b = 0; b < 7; b = b + 1) {
+                        let m = 0.5 * (la + lb);
+                        let gm = CAM_H + m * slope - terrain_h(vec2<f32>(m * q.x, m), mk);
+                        if (gm < 0.0) { lb = m; } else { la = m; }
+                    }
+                    hu = 0.5 * (la + lb);
+                    break;
+                }
+                ub = u;
+                u = u + du;
+            }
+        }
 
-        // Composite over sky/sun: hard silhouette, wires clipped by the mask…
-        col = mix(col, mtn_col, mtn_alpha);
-        // …plus a soft outer halo just above the ridge (glow bleeding into sky like refs).
-        let above_ridge = max(q.y - y_ridge, 0.0);
-        col += WIRE_BLUE * exp(-above_ridge * ppu / 5.0) * 0.20 * (1.0 - mtn_alpha)
-             * step(hor, q.y);
+        // Silhouette coverage: pixels the marched ray actually pierced are FULLY opaque
+        // (bisection put hu at sub-pixel precision, so no interior partial-alpha dither);
+        // only sky-side misses get the ~1px soft band from gmax for clean 4K edges.
+        let mtn_a = select(clamp(gmax * ppu / 1.1 + 0.5, 0.0, 1.0), 1.0, hu > 0.0);
+
+        var mtn_col = vec3<f32>(0.0);
+        if (hu > 0.0) {
+            // Resolve the lattice cell containing the hit — exact O(1), watertight.
+            let XH = hu * q.x;
+            let i0 = floor(XH / MTN_S);
+            let j0 = floor(hu / MTN_SZ);
+            let fx = XH / MTN_S - i0;
+            let fz = hu / MTN_SZ - j0;
+
+            // Corners of the cell, sampled on the true surface (shared by neighbours).
+            let va = lat_v(i0,         j0,         mk);
+            let vb = lat_v(i0 + 1.0,   j0,         mk);
+            let vc = lat_v(i0 + 1.0,   j0 + 1.0,   mk);
+            let vd = lat_v(i0,         j0 + 1.0,   mk);
+
+            // Hashed diagonal per cell: A-C split or B-D split; pick the containing tri.
+            let dg = step(0.5, hash12(vec2<f32>(i0 * 1.73 + 5.1, j0 * 2.31 + 9.7)));
+            var t0 = va;
+            var t1 = vb;
+            var t2 = vc;
+            if (dg < 0.5) {
+                if (fx < fz) { t1 = vc; t2 = vd; }    // tri A-C-D
+            } else {
+                if (fx + fz > 1.0) { t0 = vb; t1 = vc; t2 = vd; } // tri B-C-D
+            }
+
+            // Flat face fill: near-black, sparse dark-teal facets like the refs — a pure
+            // per-face constant (hash of cell), never a gradient.
+            let fh = hash12(vec2<f32>(i0 * 1.73 + dg * 13.7, j0 * 2.31 + 9.7));
+            mtn_col = vec3<f32>(0.004, 0.005, 0.013);
+            if (fh > 0.86) { mtn_col += vec3<f32>(0.007, 0.062, 0.078); }
+
+            // Wireframe: project the triangle's real vertices with the SHARED camera and
+            // measure point-to-segment distance in screen space => constant-width AA lines
+            // that converge exactly like the floor grid (they ARE mesh edges). Thin crisp
+            // azure core + tight restrained glow — refs read saturated blue on black.
+            let pa = proj(t0, hor);
+            let pb = proj(t1, hor);
+            let pc = proj(t2, hor);
+            let dmin = min(min(seg_d(q, pa, pb), seg_d(q, pb, pc)), seg_d(q, pc, pa));
+            // Sliver guard: faces crushed to a few px by perspective (far foothills) would
+            // degenererate into disconnected dashes — fade their wires out with screen area.
+            let e1 = pb - pa;
+            let e2 = pc - pa;
+            let tri_px = abs(e1.x * e2.y - e1.y * e2.x) * 0.5 * ppu * ppu;
+            let wire_fade = smoothstep(20.0, 34.0, tri_px);
+            let d_px = dmin * ppu;
+            let r_px = max(1.05, u.resolution.y * 0.0012);   // core half-width in px
+            let aa = max(fwidth(d_px), 0.30);
+            let core = 1.0 - smoothstep(r_px - aa, r_px + aa, d_px);
+            let glow = exp(-d_px * d_px / (r_px * r_px * 9.0)) * 0.30;
+            // LOD: where the projected line changes faster than a pixel can resolve it
+            // (crushed far rows), fade the wire out instead of smearing gray dashes.
+            let lod = clamp(1.8 / aa, 0.0, 1.0);
+            mtn_col += WIRE_BLUE * (core * 1.05 + glow * 0.42) * wire_fade * lod;
+        }
+
+        // Composite the opaque range over sky/stars/sun (mountains occlude everything).
+        col = mix(col, mtn_col, mtn_a);
+
+        // Bright blue glow bleeding off the silhouette ridge into the sky (refs' bloom),
+        // from the same gmax clearance metric — it also hides residual edge stair.
+        let d_out = max(-gmax, 0.0) * ppu;            // px above the surface
+        col += WIRE_BLUE * (exp(-d_out / 2.2) * 0.34 + exp(-d_out / 9.0) * 0.13)
+             * (1.0 - mtn_a);
 
         // Cyan glow line right where the range meets the grid (refs show a blue base line).
         col += WIRE_BLUE * exp(-abs(q.y - hor) * ppu / 3.5) * 0.22;
