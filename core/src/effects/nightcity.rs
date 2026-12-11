@@ -1,13 +1,16 @@
 //! NIGHT CITY — a rainy neon megacity skyline, painted the way the Cyberpunk
 //! refs read at a glance: canyons of near-black towers stacked in five depth
-//! layers, every facade pricked with hashed window grids (warm sodium vs cool
-//! office light), saturated neon strips and glowing billboard panels riding the
-//! mid-ground walls, smog fog dissolving each layer toward a hot horizon glow,
-//! wet-street color pools glimpsed between the foreground towers, faint drizzle
-//! and one slow searchlight stirring the haze. Purely procedural in normalized
-//! coords: works portrait -> ultrawide because every feature is hashed from
-//! world-space cells, never from screen position. Colors are authored
-//! display-referred and linearized on write (sRGB swapchain), like its siblings.
+//! layers, every facade pricked with hashed window grids whose hue family is
+//! rolled PER BUILDING (sodium gold / cool blue-white / cyan / rare magenta-teal
+//! districts), rooflines varied with setbacks, slopes and rooftop clutter (AC
+//! blocks, water towers, construction cranes), saturated neon strips and glowing
+//! billboard panels riding the mid-ground walls, smog fog dissolving each layer
+//! toward a hot horizon glow, wet-street color pools on a STRAIGHT curb glimpsed
+//! between the foreground towers, faint drizzle and one slow searchlight stirring
+//! the haze. Purely procedural in normalized coords: works portrait -> ultrawide
+//! because every feature is hashed from world-space cells, never from screen
+//! position. Colors are authored display-referred and linearized on write
+//! (sRGB swapchain), like its siblings.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "nightcity",
@@ -130,28 +133,46 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let hB = hash12(vec2<f32>(ci * 2.93 + li * 11.9, li * 9.4 + 3.1));
         let hC = hash12(vec2<f32>(ci * 4.17 + li * 23.7, li * 2.8 + 8.9));
 
+        // extra per-cell trait lotteries (all hashed, no params): roof style, slope
+        // direction, and floor-grid density — these keep the skyline from reading as
+        // a row of identical rectangular slabs
+        let hS  = hash12(vec2<f32>(ci * 6.97 + li * 5.31, li * 8.30 + 0.4));
+        let hS2 = hash12(vec2<f32>(ci * 8.11 + li * 3.77, li * 4.60 + 5.9));
+        let hF  = hash12(vec2<f32>(ci * 2.35 + li * 13.7, li * 1.00 + 2.2));
+
         // gap cells: slivers of glowing smog between towers (all the refs have them)
         let skipP = st.z;
         let halfW = bw * mix(0.34, 0.50, hB);
         let dx = abs(xw - cx + (hA - 0.5) * bw * 0.18);
         let topY = st.x + st.y * pow(hC, 1.7);
-        let inMain = step(dx, halfW) * step(p.y, topY);
 
-        // setback tiers: narrower boxes stacked above the roof (varied silhouettes)
+        // sloped roofs: ~20% of towers get their roofline skewed across the facade
+        // width (classic angled corporate tops) instead of a flat slab crown
+        let slopeK = select(0.0, mix(-0.14, 0.14, hS2), hS > 0.80);
+        let topR = topY + slopeK * clamp((xw - cx) / halfW, -1.0, 1.0); // sloped roofline (per-fragment)
+        let inMain = step(dx, halfW) * step(p.y, topR);
+
+        // setback tiers: narrower boxes stacked above the roof (varied silhouettes).
+        // "crown band" cells (hS 0.62..0.80) stack more aggressively -> stronger
+        // stepped/art-deco profiles among the flat tops; band stays disjoint from
+        // the sloped-roof band (>0.80) so no cell gets both
+        let crownBand = step(0.62, hS) * (1.0 - step(0.80, hS));
+        let tThr = mix(0.45, 0.28, crownBand);
         var tier = 0.0;
         for (var k: f32 = 1.0; k < 3.0; k += 1.0) {
             let hk = hash12(vec2<f32>(ci * 7.7 + k * 13.1, li * 6.3));
-            if (hk > 0.45) {
+            if (hk > tThr) {
                 let tw = halfW * (0.62 - 0.20 * k);
                 let tt = topY + mix(0.07, 0.22, hk) * k;
                 tier = max(tier, step(dx, tw) * step(p.y, tt));
             }
         }
 
-        // antenna spire on tall-ish roofs
+        // antenna spire on tall-ish roofs (vestigial always-true factor dropped);
+        // anchored at cell center where the sloped roofline equals topY anyway
         let ha = hash12(vec2<f32>(ci * 5.3 + li * 29.7, li * 3.9));
         let antH = mix(0.06, 0.34, ha) * step(0.55, hB);
-        let inAnt = step(dx, bw * 0.018) * step(p.y, topY + antH) * step(topY, p.y - (-9.0));
+        let inAnt = step(dx, bw * 0.018) * step(p.y, topY + antH);
 
         let inBuilding = clamp(inMain + tier + inAnt, 0.0, 1.0);
         let onFacade = inBuilding > 0.5;
@@ -160,30 +181,60 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         var fcol = vec3<f32>(0.0);
         if (onFacade) {
             // silhouette shade with per-building variation and a faint sky rim
-            let rim = 1.0 + 0.6 * smoothstep(topY - 0.45, topY, p.y);
+            let rim = 1.0 + 0.6 * smoothstep(topR - 0.45, topR, p.y);
             fcol = mix(vec3<f32>(0.012, 0.014, 0.026), vec3<f32>(0.022, 0.020, 0.032), d)
                  * (0.8 + 0.5 * hA) * rim;
 
-            // windows: world-space grid, softened edges to keep small cells from aliasing
-            let cw = mix(46.0, 27.0, d);              // window columns per world unit
-            let g = vec2<f32>(xw * cw + hA * 9.0, p.y * cw * 1.18 + hB * 7.0);
+            // windows: world-space grid, softened edges to keep small cells from aliasing.
+            // Column pitch AND floor height are both rolled per tower via hF, so some
+            // buildings read as dense tight office floors and others as sparse lofts —
+            // no two towers share the same window rhythm anymore.
+            let cw = mix(46.0, 27.0, d) * mix(0.78, 1.30, hF);   // columns per world unit
+            let rf = cw * mix(1.05, 1.50, fract(hF * 7.31));     // floor pitch (own roll)
+            let g = vec2<f32>(xw * cw + hA * 9.0, p.y * rf + hB * 7.0);
             let gi = floor(g);
             let gf = fract(g) - 0.5;
             let wmx = smoothstep(0.34, 0.20, abs(gf.x));
             let wmy = smoothstep(0.38, 0.24, abs(gf.y));
             let winMask = wmx * wmy;
 
-            // lit decision: more lights on nearer buildings, scaled by param;
-            // the foreground layer (li 4) stays sparse so the bottom reads calm for icons
-            let litP = clamp(mix(0.34, 0.58, d) * min(winAmt, 1.6), 0.0, 0.92)
-                     * mix(1.0, 0.5, step(3.5, li));
+            // lit decision: more lights on nearer buildings, scaled by param, with a
+            // per-tower lottery (hF) so neighboring buildings differ in occupancy —
+            // some dark after-hours slabs beside brightly lit ones; the foreground
+            // layer (li 4) stays sparse so the bottom reads calm for icons
+            let litP = clamp(mix(0.34, 0.58, d) * min(winAmt, 1.6)
+                       * mix(0.72, 1.18, fract(hF * 3.77))
+                       * mix(1.0, 0.5, step(3.5, li)), 0.0, 0.92);
             let hl = hash12(gi + vec2<f32>(li * 37.7, li * 5.2));
             if (hl < litP) {
-                // warm sodium vs cool office light; warmth param tilts the mix
-                let hc = hash12(gi * 1.61 + 4.7);
-                let warmThresh = mix(0.68, 0.30, warmth);
-                let wcol = mix(vec3<f32>(0.58, 0.78, 1.00), vec3<f32>(1.00, 0.74, 0.40),
-                               step(warmThresh, hc));
+                // per-building light identity: each tower rolls ONE dominant hue
+                // family — sodium gold, cool office blue-white, electric cyan district,
+                // rare magenta wash / pale teal — so the skyline reads as distinct lit
+                // districts instead of one uniform palette. The warmth param slides the
+                // family bands (high warmth crowds cells toward gold, low opens them
+                // to the cooler/rarer families). Hardcoded variety, not a new knob.
+                let wb = hash12(vec2<f32>(ci * 5.17 + li * 7.9, li * 3.1 + 4.2));
+                let t1 = mix(0.36, 0.60, warmth);              // gold band ceiling
+                let t2 = t1 + mix(0.27, 0.19, warmth);          // + blue-white band
+                let t3 = t2 + mix(0.18, 0.11, warmth);          // + cyan band
+                var wcol = vec3<f32>(1.00, 0.73, 0.40);         // sodium gold district
+                if (wb >= t1) {
+                    wcol = vec3<f32>(0.60, 0.79, 1.00);         // cool office blue-white
+                }
+                if (wb >= t2) {
+                    wcol = vec3<f32>(0.42, 0.95, 1.00);         // electric cyan tower
+                }
+                if (wb >= t3 && wb < t3 + mix(0.14, 0.06, warmth)) {
+                    wcol = vec3<f32>(1.00, 0.48, 0.82);         // magenta wash building
+                }
+                if (wb >= t3 + mix(0.14, 0.06, warmth)) {
+                    wcol = vec3<f32>(0.55, 1.00, 0.70);         // rare pale teal (~4-5% left)
+                }
+
+                // a few windows per tower break family with white fluorescent —
+                // tenants vary even inside one colored building
+                let wv = hash12(gi * 1.61 + 4.7);
+                wcol = mix(wcol, vec3<f32>(0.85, 0.92, 1.0), step(0.94, wv));
 
                 // a few windows flicker slowly (never strobe: smooth sinusoids only)
                 let hf = hash12(gi + 19.1);
@@ -199,8 +250,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
 
             // faint cool rim light along rooflines: the refs' towers catch a thin
-            // edge glow from the sky, which makes silhouettes read as buildings
-            let rimLine = smoothstep(0.022, 0.004, abs(p.y - topY)) * step(dx, halfW);
+            // edge glow from the sky, which makes silhouettes read as buildings —
+            // follows topR so sloped roofs get their lit edge too
+            let rimLine = smoothstep(0.022, 0.004, abs(p.y - topR)) * step(dx, halfW);
             fcol += vec3<f32>(0.55, 0.62, 0.70) * rimLine * 0.14 * (0.5 + 0.5 * haze)
                   * mix(0.35, 1.0, d);
         }
@@ -333,6 +385,52 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let blink = pow(max(sin(u.time * motion * mix(1.2, 2.0, hA) + ci * 1.7), 0.0), 14.0);
             col += vec3<f32>(1.0, 0.10, 0.14) * exp(-bd * 60.0) * blink * 2.2;
         }
+
+        // ----- rooftop clutter: AC penthouses / water-tower blocks ----------
+        // small dark masses sitting on the roofline (up to two per tower); they
+        // break up flat slab tops. Sizes are ABSOLUTE world units — physical
+        // objects must not scale with building width or wide foreground towers
+        // get monolith slabs. Drawn after fog so they read as silhouettes
+        // against the smog behind, with a thin lit top edge for definition.
+        let hK1 = hash12(vec2<f32>(ci * 9.71 + li * 6.13, li * 3.37));
+        let hK2 = hash12(vec2<f32>(ci * 4.53 + li * 8.91, li * 7.79 + 1.1));
+        for (var k: f32 = 1.0; k < 3.0; k += 1.0) {
+            let hkk = select(hK1, hK2, k > 1.5);
+            if (hkk > mix(0.62, 0.82, k - 1.0)) {
+                let sgn = select(-1.0, 1.0, fract(hkk * 7.31) > 0.5);
+                let bx = cx + sgn * bw * mix(0.08, 0.26, fract(hkk * 3.97));
+                let kw = mix(0.010, 0.026, fract(hkk * 5.13));   // half-width, world units
+                let kh = mix(0.028, 0.075, fract(hkk * 9.71));   // height above roofline
+                let roofAtBx = topY + slopeK * clamp((bx - cx) / halfW, -1.0, 1.0);
+                let boxM = step(abs(xw - bx), kw) * step(p.y, roofAtBx + kh);
+                col = mix(col, mix(vec3<f32>(0.008, 0.009, 0.016), fogCol, fogAmt * 0.6), boxM);
+                // thin top edge catches the sky so the mass reads against dark facades
+                col += vec3<f32>(0.45, 0.50, 0.58)
+                     * smoothstep(0.008, 0.0025, abs(p.y - (roofAtBx + kh)))
+                     * step(abs(xw - bx), kw) * 0.10;
+            }
+        }
+
+        // ----- rooftop construction cranes: mast + jib notch ---------------
+        // ~10% of the two mid walls carry a thin crane silhouette with a slow
+        // warm hazard light at the jib tip — the "city under construction" beat.
+        // Again absolute world-unit sizes so they stay dainty on every layer.
+        let hCr = hash12(vec2<f32>(ci * 11.3 + li * 27.9, li * 5.7));
+        if (hCr > 0.90 && li > 0.5 && li < 3.5) {
+            let sgn = select(-1.0, 1.0, hK2 > 0.4);
+            let mH = mix(0.07, 0.15, fract(hCr * 6.7));   // mast height above roof
+            let jL = mix(0.06, 0.13, fract(hCr * 3.1));   // jib reach (working side)
+            let tx = (xw - cx) * sgn;                     // signed distance along jib axis
+            let mastM = step(abs(xw - cx), 0.0045) * step(p.y, topY + mH);
+            // horizontal jib at the mast head: long working side + short counter-stub
+            let jibM = step(abs(p.y - (topY + mH)), 0.004) * step(-bw * 0.16, tx) * step(tx, jL);
+            let craneM = max(mastM, jibM);
+            col = mix(col, mix(vec3<f32>(0.015, 0.014, 0.022), fogCol, 0.25), craneM);
+            // slow-blinking amber marker at the jib tip keeps the notch alive
+            let bd = length(vec2<f32>(xw - (cx + sgn * jL), p.y - (topY + mH)));
+            let cblink = pow(max(sin(u.time * motion * 0.9 + ci * 2.7), 0.0), 8.0);
+            col += vec3<f32>(1.0, 0.55, 0.25) * exp(-bd * 90.0) * (0.35 + 0.65 * cblink) * 1.5;
+        }
     }
 
     // ---------- wet street strip: calm rain-slick road ---------------------
@@ -340,7 +438,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // streaks that are pure 1D column noise (zero y-variation = perfectly
     // stretched reflections) gated to sit beneath their own pool — no
     // per-pixel sparkle anywhere in this band, so it reads as wet road.
-    let gLine = -0.72 + vnoise(vec2<f32>(p.x * 4.3, 19.0)) * 0.08; // uneven curb line
+    // The curb is a CONSTANT y: the previous vnoise-wobbled boundary made every
+    // street feature (asphalt edge, curb glow, sheen band, pool falloff) trace an
+    // ugly horizontal wave through the tower bases — that artifact is gone.
+    let gLine = -0.72;   // straight curb line
     if (p.y < gLine) {
         // base asphalt: dark and quiet, gently lighter toward the curb lip
         let up = smoothstep(gLine - 0.5, gLine, p.y); // 0 far below .. 1 at skyline edge
@@ -365,12 +466,13 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 let streak = 0.45 + 0.40 * wob + 0.15 * fine;
 
                 // pools are brightest at the curb and fade toward the viewer —
-                // light spill on road receding away from the skyline
-                let fall = exp(-(gLine - p.y) * mix(2.6, 3.8, hj1));
+                // light spill on road receding away from the skyline; steeper
+                // decay keeps light hugging the curb so asphalt below reads clean
+                let fall = exp(-(gLine - p.y) * mix(3.0, 4.4, hj1));
 
                 glowSum += neonPalette(fract(hj1 * 4.1 + j * 0.31)) * poolMask * streak * fall;
             }
-            col += glowSum * 0.34 * mix(0.35, 1.0, poolA);
+            col += glowSum * 0.42 * mix(0.35, 1.0, poolA);
 
             // one broad wet sheen under the curb (soft band, not sin-stripes)
             col += vec3<f32>(0.10, 0.10, 0.12) * exp(-abs(p.y - gLine + 0.06) * 9.0) * 0.45;
