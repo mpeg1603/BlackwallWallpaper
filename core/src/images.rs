@@ -442,6 +442,22 @@ fn fit_within(limits: &wgpu::Limits, w: u32, h: u32) -> Option<(u32, u32)> {
     Some((((w as f64 * scale).floor() as u32).max(1), ((h as f64 * scale).floor() as u32).max(1)))
 }
 
+/// Error unless `rgba_len` bytes cover `layers` full RGBA layers of a
+/// `(w, h)` frame. Corrupt/truncated animated decodes can report more frames
+/// than they have pixel data for; the GPU upload slices per layer, so this
+/// must fail cleanly instead of letting an out-of-bounds slice panic abort
+/// the daemon (panic = "abort" in release).
+fn ensure_layers_fit(w: u32, h: u32, layers: usize, rgba_len: usize) -> Result<(), EngineError> {
+    let layer_bytes = (w as usize) * (h as usize) * 4;
+    if rgba_len < layers.saturating_mul(layer_bytes) {
+        return Err(EngineError(format!(
+            "decoded frame data incomplete: need {} bytes for {} {}x{} layer(s), have {}",
+            layers.saturating_mul(layer_bytes), layers, w, h, rgba_len
+        )));
+    }
+    Ok(())
+}
+
 impl GpuImage {
     /// Upload decoded frames to the GPU as a single 2D array texture. Frames
     /// larger than the device's texture limits are downscaled (with a warning)
@@ -453,7 +469,7 @@ impl GpuImage {
 
         // Downscale oversized stills/frames to fit the 2D texture limit.
         if let Some((nw, nh)) = fit_within(&limits, w, h) {
-            eprintln!(
+            crate::logln!(
                 "[blackwall] image too large for GPU limits ({}x{} > {}): downscaling to {}x{}",
                 w, h, limits.max_texture_dimension_2d, nw, nh
             );
@@ -479,11 +495,47 @@ impl GpuImage {
         let max_layers = ctx.device.limits().max_texture_array_layers;
         let n = (frames.frame_count.max(1) as u32).min(max_layers);
         if (n as usize) < frames.frame_count {
-            eprintln!(
+            crate::logln!(
                 "[blackwall] image has {} frames but GPU limits arrays to {}; using first {}",
                 frames.frame_count, max_layers, n
             );
         }
+
+        // Guard the per-layer slice below: a decoder that produced fewer bytes
+        // than `frame_count * w * h * 4` (truncated/corrupt animated file) must
+        // yield an error, never an out-of-bounds panic — with panic=abort that
+        // would take the whole daemon down.
+        let layer_bytes = (w as usize) * (h as usize) * 4;
+        ensure_layers_fit(w, h, n as usize, frames.rgba.len())?;
+
+        // wgpu routes uncaptured device errors (e.g. OutOfMemory while
+        // allocating this texture) to its default handler, which PANICS — and
+        // with panic=abort that kills the daemon on a merely oversized image
+        // under VRAM pressure. Push scopes so allocation/validation failures
+        // surface as Err instead: the caller then logs and keeps the current
+        // wallpaper. (create_texture is wgpu's one infallible-looking entry
+        // point here; it swallows errors into that handler.)
+        let oom_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = Self::upload_inner_scoped(ctx, frames, w, h, n, layer_bytes);
+        // Pop innermost-first; report whichever scope caught something.
+        if let Some(err) = pollster::block_on(val_scope.pop()) {
+            return Err(EngineError(format!("GPU rejected image upload: {err}")));
+        }
+        if let Some(err) = pollster::block_on(oom_scope.pop()) {
+            return Err(EngineError(format!("GPU out of memory uploading image: {err}")));
+        }
+        result
+    }
+
+    fn upload_inner_scoped(
+        ctx: &GpuContext,
+        frames: &ImageFrames,
+        w: u32,
+        h: u32,
+        n: u32,
+        layer_bytes: usize,
+    ) -> Result<Self, EngineError> {
 
         let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wallpaper-image"),
@@ -498,7 +550,6 @@ impl GpuImage {
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
 
-        let layer_bytes = (w as usize) * (h as usize) * 4;
         for i in 0..n as usize {
             let start = i * layer_bytes;
             ctx.queue.write_texture(
@@ -681,4 +732,47 @@ fn debug_frame_at_webp() {
         print!("{idx} ");
     }
     println!();
+}
+
+// ------------------------------ crash-regression tests ------------------------
+
+/// A frame buffer that cannot cover all announced layers must be reported as
+/// an error (never panic): this used to be an out-of-bounds slice in the GPU
+/// upload path, fatal under `panic = "abort"`.
+#[test]
+fn test_incomplete_frame_data_is_an_error_not_a_panic() {
+    // Exact fit: 2 layers of 2x2 RGBA = 32 bytes.
+    assert!(ensure_layers_fit(2, 2, 2, 32).is_ok());
+    // One byte short: must Err, not panic.
+    let e = ensure_layers_fit(2, 2, 2, 31).unwrap_err();
+    assert!(e.to_string().contains("incomplete"), "{e}");
+    // Absurd layer count (corrupt header) must also Err cleanly.
+    assert!(ensure_layers_fit(4096, 4096, usize::MAX, 1_000_000).is_err());
+    // Zero layers always fine.
+    assert!(ensure_layers_fit(8, 8, 0, 0).is_ok());
+}
+
+/// Garbage / truncated files must come back as Err from `decode`, never panic.
+#[test]
+fn test_decode_bad_files_return_errors() {
+    let dir = std::env::temp_dir().join("blackwall-badimg-test");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cases: [(&str, &[u8]); 4] = [
+        ("empty.png", b""),
+        ("garbage.jpg", b"this is not an image at all".as_slice()),
+        // Valid PNG signature then truncated mid-header.
+        ("trunc.png", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x12]),
+        // RIFF/WEBP container without any VP8 payload.
+        ("trunc.webp", b"RIFFxxxxWEBPVP8 x"),
+    ];
+    for (name, bytes) in cases {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let r = decode(&p);
+        assert!(r.is_err(), "{name}: expected Err, got Ok({:?}x{:?})", r.as_ref().map(|f| f.width), r.as_ref().map(|f| f.height));
+    }
+    // Missing file: Err, not panic.
+    assert!(decode(&dir.join("does-not-exist.png")).is_err());
+    std::fs::remove_dir_all(&dir).ok();
 }

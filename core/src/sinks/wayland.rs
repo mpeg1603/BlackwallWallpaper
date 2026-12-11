@@ -223,7 +223,7 @@ fn enumerate_outputs(
             }
         }
         if std::env::var("BLACKWALL_DEBUG").is_ok() {
-            eprintln!("[blackwall:dbg] bound {n_wl} wl_output(s)");
+            crate::logln!("[blackwall:dbg] bound {n_wl} wl_output(s)");
         }
     });
 
@@ -247,7 +247,7 @@ fn enumerate_outputs(
     }
     if std::env::var("BLACKWALL_DEBUG").is_ok() {
         for o in &state.outputs {
-            eprintln!("[blackwall:dbg] out {:?} {}x{}", o.name, o.width, o.height);
+            crate::logln!("[blackwall:dbg] out {:?} {}x{}", o.name, o.width, o.height);
         }
     }
 }
@@ -648,7 +648,7 @@ fn load_image_content(
     });
 
     let (scaling, anchor) = resolve_fit(&req.fit);
-    eprintln!(
+    crate::logln!(
         "[blackwall] image '{}': {}x{} x{} frame(s){} decoded in {:.0}ms (scaling={} anchor={})",
         path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
         frames.width,
@@ -683,8 +683,8 @@ pub fn run(
     ctrl_rx: Receiver<LiveCmd>,
 ) -> Result<(), EngineError> {
     let mut sink = WaylandSink::new(cfg.output.as_deref())?;
-    eprintln!("[blackwall] {}", sink.describe());
-    eprintln!("[blackwall] {}", detector.describe());
+    crate::logln!("[blackwall] {}", sink.describe());
+    crate::logln!("[blackwall] {}", detector.describe());
 
     // Probe once on the initial surface to negotiate formats/present modes;
     // they are stable across surfaces of one connection, and the probe is
@@ -755,7 +755,7 @@ pub fn run(
 
     let start = Instant::now();
     let mut next_frame = start;
-    eprintln!(
+    crate::logln!(
         "[blackwall] presenting format={:?} mode={} {}",
         format,
         if frame_budget == Duration::ZERO { "vsync".to_string() } else { format!("{}fps cap", cfg.fps) },
@@ -776,15 +776,15 @@ pub fn run(
                 if let Some(eff) = effects::get(&id) {
                     content = Content::Effect(build_run_state(ctx, &ubo, format, eff)?);
                     effects::seed_params(eff, uniforms);
-                    eprintln!("[blackwall] switched to '{}'", eff.id);
+                    crate::logln!("[blackwall] switched to '{}'", eff.id);
                 } else {
-                    eprintln!("[blackwall] unknown effect '{id}' (ignored)");
+                    crate::logln!("[blackwall] unknown effect '{id}' (ignored)");
                 }
             }
             Ok(LiveCmd::SetImage(req)) => {
                 match load_image_content(ctx, &ubo, format, &req, uniforms.time) {
                     Ok(ic) => content = Content::Image(ic),
-                    Err(e) => eprintln!("[blackwall] image load failed ({e}) — keeping current"),
+                    Err(e) => crate::logln!("[blackwall] image load failed ({e}) — keeping current"),
                 }
             }
             Ok(LiveCmd::SetParams(vals)) => {
@@ -799,7 +799,7 @@ pub fn run(
                     Duration::ZERO
                 };
                 next_frame = Instant::now(); // resync pacing after a cap change
-                eprintln!("[blackwall] fps cap: {}", if fps == 0 { "vsync".to_string() } else { format!("{fps}") });
+                crate::logln!("[blackwall] fps cap: {}", if fps == 0 { "vsync".to_string() } else { format!("{fps}") });
             }
             Ok(LiveCmd::SetOutput(name)) => match sink.switch_output(&name) {
                 Ok((nw, nh)) => {
@@ -811,12 +811,12 @@ pub fn run(
                             w = nw.max(1);
                             h = nh.max(1);
                             surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
-                            eprintln!("[blackwall] moved to output '{name}' ({}x{})", w, h);
+                            crate::logln!("[blackwall] moved to output '{name}' ({}x{})", w, h);
                         }
-                        Err(e) => eprintln!("[blackwall] wgpu surface recreation failed: {e}"),
+                        Err(e) => crate::logln!("[blackwall] wgpu surface recreation failed: {e}"),
                     }
                 }
-                Err(e) => eprintln!("[blackwall] {e}"),
+                Err(e) => crate::logln!("[blackwall] {e}"),
             },
             Ok(LiveCmd::Stop) => break,
             Err(RecvTimeoutError::Disconnected) => break, // TUI gone: exit cleanly
