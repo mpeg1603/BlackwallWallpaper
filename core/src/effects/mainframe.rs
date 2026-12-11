@@ -7,12 +7,16 @@
 //! by casting y-flipped rays back into it. Everything is projected from one
 //! vanishing point through real depth math, so it stays coherent portrait ->
 //! ultrawide; fog eats the far end into deep shadow and keeps frame center calm
-//! enough for desktop icons. Pure fragment-shader geometry.
+//! enough for desktop icons. A slow continuous camera dolly glides down the hall
+//! (Camera speed param): every surface pattern is sampled at world-z plus the
+//! travel offset, so cabinets grow and slide past while fresh racks emerge from
+//! the fog ahead — floor reflections track their sources automatically. Pure
+//! fragment-shader geometry.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "mainframe",
     name: "Arasaka Mainframe",
-    description: "Server hall of the Arasaka tower: rack cabinets, blinking red status LEDs, light bars and reflections on a glossy floor.",
+    description: "Server hall of the Arasaka tower: rack cabinets, blinking red status LEDs, light bars and reflections on a glossy floor — with a slow forward camera dolly.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -21,7 +25,7 @@ struct Uniforms {
     aspect: f32,
     _pad1: f32,
     p0: vec4<f32>, // x=rack scale y=led activity z=blink rate w=red intensity
-    p1: vec4<f32>, // x=floor reflection y=cool accents
+    p1: vec4<f32>, // x=floor reflection y=cool accents z=camera speed (dolly)
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -35,6 +39,21 @@ const WALLD = 1.05;  // wall-plane constant: side-wall depth z = WALLD / |x|
 const EYEH  = 1.12;  // camera height above the floor plane (world y=0)
 const FOCY  = 1.50;  // vertical focal length: Yw = EYEH + (y-HPOFF)*z/FOCY
 const CEILH = 2.30;  // ceiling height
+
+// ---- camera dolly -------------------------------------------------------------
+// Continuous forward travel along the hall in world units. Every surface pattern
+// (cabinet seams, LED grid, light bars, ceiling/floor slab joints, strip fixtures)
+// is sampled at `z + camZ()` instead of raw depth: features ride outward from the
+// vanishing point, growing as they near the frame edges and exiting behind the
+// camera while fresh ones emerge in the fog — a classic dolly-forward move. Fog,
+// LED fade and strip glow stay keyed to *relative* depth `z`, so the mist hangs
+// around the camera and advancing racks brighten out of it. Deliberately no
+// modulo wrap: pattern hashes key on absolute cell indices, so the motion can run
+// forever with zero loop seams (f32 travel stays far below sub-cell jitter for
+// any realistic session length at these rates).
+const DOLLY = 1.35;  // world units per second at Camera speed = 1 (slow stroll)
+
+fn camZ() -> f32 { return u.time * clamp(u.p1.z, 0.0, 2.0) * DOLLY; }
 
 struct Mat {
     base: vec3<f32>,   // lit albedo (suppressed on reflection passes)
@@ -60,12 +79,16 @@ fn wallMat(z: f32, yw: f32, sside: f32, soft: f32) -> Mat {
     let ffwz = fwidth(z) + 1e-4;
     let fwyz = fwidth(yw) + 1e-4;
 
+    // absolute world coordinate along the hall including camera travel — patterns
+    // slide past with the dolly; fog/fade below stay on relative `z` instead
+    let zt = z + camZ();
+
     // cabinet body: dark slate face plates, per-cabinet variation. The faces are
     // lit by a fake ambient term (below) so seams and slots stay readable —
     // refs' cabinets are dim but never pure black paper.
     let cw = 0.55 * rs;                             // one cabinet along the hall
-    let cabId = floor(z / cw);
-    let fz = fract(z / cw);
+    let cabId = floor(zt / cw);
+    let fz = fract(zt / cw);
     let hCab = hash12(vec2<f32>(cabId * 1.93 + sside * 7.31, 2.7));
     m.base = mix(vec3<f32>(0.078, 0.080, 0.102), vec3<f32>(0.140, 0.130, 0.152), hCab)
            * (0.9 + 0.2 * hash11(hCab * 91.7));
@@ -100,8 +123,8 @@ fn wallMat(z: f32, yw: f32, sside: f32, soft: f32) -> Mat {
 
     // ---- vertical light bars on ~half of the cabinet-group boundaries -------
     let bw = 1.25 * rs;                             // bar pitch (world units)
-    let bi = floor(z / bw);
-    let dbz = min(fract(z / bw), 1.0 - fract(z / bw)) * bw;
+    let bi = floor(zt / bw);
+    let dbz = min(fract(zt / bw), 1.0 - fract(zt / bw)) * bw;
     let hBar = hash12(vec2<f32>(bi * 1.71 + sside * 5.7, 4.9));
     // bars span mid-height with soft rounded ends (refs' glowing red strips)
     let wy = smoothstep(0.30, 0.62, yw) * (1.0 - smoothstep(CEILH - 0.85, CEILH - 0.45, yw));
@@ -120,7 +143,7 @@ fn wallMat(z: f32, yw: f32, sside: f32, soft: f32) -> Mat {
     // ---- status LED grid: dense tiny dots in (depth x height) world cells ---
     let CZ = 0.052 * rs;
     let CY = 0.040 * rs;
-    let g = vec2<f32>(z / CZ, yw / CY);
+    let g = vec2<f32>(zt / CZ, yw / CY);
     let gi = floor(g);
     let gf = fract(g) - 0.5;
     // LEDs cluster into node patches with dark gaps between — uniform scatter
@@ -181,8 +204,11 @@ fn ceilMat(xc: f32, zc: f32, soft: f32) -> Mat {
     var m: Mat;
     m.base = vec3<f32>(0.016, 0.017, 0.023);
 
+    // absolute depth incl. camera travel: slab joints and fixtures slide past
+    let zt = zc + camZ();
+
     // panel seams across the ceiling slabs
-    let sgz = min(fract(zc / 1.3), 1.0 - fract(zc / 1.3)) * 1.3;
+    let sgz = min(fract(zt / 1.3), 1.0 - fract(zt / 1.3)) * 1.3;
     let sgx = min(fract((xc + 1.0) / 0.8), 1.0 - fract((xc + 1.0) / 0.8)) * 0.8;
     m.base *= 1.0 - 0.45 * exp(-pow(sgz / (fwidth(zc) * 1.2 + 0.006), 2.0));
     m.base *= 1.0 - 0.35 * exp(-pow(sgx / (fwidth(xc) + 0.006), 2.0));
@@ -194,7 +220,7 @@ fn ceilMat(xc: f32, zc: f32, soft: f32) -> Mat {
     // cool-white strip fixtures: two dashed rows running into the vanishing
     // point — the refs' only contrast against all that red
     let dx = abs(abs(xc) - 0.45);
-    let dzs = abs(fract(zc / 2.3 + 0.5) - 0.5) * 2.3;    // dist to fixture center
+    let dzs = abs(fract(zt / 2.3 + 0.5) - 0.5) * 2.3;    // dist to fixture center
     let segm = smoothstep(0.62, 0.44, dzs);
     let wdt = 0.055 + fwidth(xc) * (1.0 + soft * 6.0);   // reflections smear wider
     let bar = exp(-pow(dx / wdt, 2.0));
@@ -235,8 +261,9 @@ fn scene(q: vec2<f32>) -> vec4<f32> {
         let xf = q.x * zf / WALLD;
         var col = vec3<f32>(0.016, 0.017, 0.024);   // glossy near-black slate
 
-        // slab seams in world space (thin, darker)
-        let sgz = min(fract(zf / 1.3), 1.0 - fract(zf / 1.3)) * 1.3;
+        // slab seams in world space (thin, darker), sliding with the camera dolly;
+        // guide lanes are lateral so they rightly stay put while the floor streams by
+        let sgz = min(fract((zf + camZ()) / 1.3), 1.0 - fract((zf + camZ()) / 1.3)) * 1.3;
         let sgx = min(fract((xf + 1.0) / 0.8), 1.0 - fract((xf + 1.0) / 0.8)) * 0.8;
         col *= 1.0 - 0.40 * exp(-pow(sgz / (fwidth(zf) * 1.2 + 0.005), 2.0));
         col *= 1.0 - 0.30 * exp(-pow(sgx / (fwidth(xf) + 0.005), 2.0));
@@ -322,5 +349,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         super::EffectParam { name: "Red intensity", min: 0.0, max: 2.0, def: 1.0 },
         super::EffectParam { name: "Floor reflection", min: 0.0, max: 1.0, def: 0.7 },
         super::EffectParam { name: "Cool accents", min: 0.0, max: 1.5, def: 0.8 },
+        // index 6 -> p1.z: dolly velocity in "strolls" (world units/s = value*1.35).
+        super::EffectParam { name: "Camera speed", min: 0.0, max: 2.0, def: 1.0 },
     ],
 };

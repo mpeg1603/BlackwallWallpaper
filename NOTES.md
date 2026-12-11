@@ -12,6 +12,11 @@
 - [ ] Phase 9: optimization pass all effects (`blackwall bench` subcommand; profile @1080p/4K; RESULTS in NOTES), tag v0.1.0.
 - Subagents (lighter local qwen4) may draft README/PKGBUILD/ThemeSwitcher-python/single-effect shaders; core arch + all visual QA stay with main agent.
 
+## Pending tweak — Arasaka Mainframe forward dolly + Camera speed param (2026-12-11)
+- `mainframe` now dollies continuously forward down the hall: every surface pattern (cabinet seams/IDs, LED grid+node patches, red light bars, ceiling slab joints, strip-fixture dashes, floor slab seams) is sampled at world-z + travel (`u.time * speed * 1.35`), so racks grow and slide past the frame edges while new ones emerge from the fog at the vanishing point; fog/LED fade stay camera-relative so advancing cabinets brighten out of the mist. Floor reflections track automatically (reflAt reads the same offset-shifted materials). No modulo wrap — hashes key on absolute cell indices, so there are no loop seams ever.
+- **New param**: "Camera speed" — slot **p1.z / params index 6**, range **0..2**, default **1** (world velocity = value × 1.35 units/s; 0 = static hall). All other mainframe slots unchanged: p0.x Rack scale, p0.y LED activity, p0.z Blink rate, p0.w Red intensity, p1.x Floor reflection, p1.y Cool accents. Effect now uses 7 of the 16 f32 slots (p1.z was free — no existing slot moved).
+- Migration: every path seeds effect defaults before applying saved overrides slot-by-slot (`effects::seed_params` + indexed overwrite in offscreen/wayland), so pre-existing assignments/settings with ≤6 params keep working and get Camera speed = default 1.0. `id: "mainframe"` untouched.
+
 ## Known issues / gotchas
 - Offscreen export panics for widths not multiple of **64px** (`Bytes per row is not a multiple of 256` in wgpu copy) — fix by rounding copy width internally when convenient (Phase 9 candidate).
 - awww-daemon still paused+cleared from earlier debugging; user can `awww unpause && awww restore`.
