@@ -123,7 +123,7 @@ pub fn build_items(dirs: &[PathBuf]) -> (Vec<ImageItem>, Vec<String>, Vec<usize>
 #[cfg(test)]
 pub(crate) fn scratch(name: &str) -> PathBuf {
     // Unique scratch dir under /tmp/opencode/bw-tui-test (tests never touch
-    // real wallpaper folders). Caller removes it.
+    // real wallpaper folders). Caller removes it. In restricted CI environments, use fallback path if needed.
     let mut p = std::env::temp_dir();
     p.push("opencode");
     p.push("bw-tui-test");
@@ -132,8 +132,18 @@ pub(crate) fn scratch(name: &str) -> PathBuf {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    std::fs::create_dir_all(&p).unwrap();
-    p
+    
+    match std::fs::create_dir_all(&p) {
+        Ok(_) => p,
+        Err(e) => {
+            // Fallback: use a temp directory that should always be writable in test contexts
+            let fallback = format!("/tmp/bw-tui-test-{}-{}", name, std::process::id());
+            match std::fs::create_dir_all(&fallback) {
+                Ok(_) => PathBuf::from(fallback),
+                Err(e2) => panic!("Failed to create scratch dir at {} and {}: {}", p.display(), fallback, e2),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
