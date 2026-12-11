@@ -125,7 +125,12 @@ struct AppState {
     image_sel: usize,
     top_images: usize,
     prompt: Option<Prompt>,
-
+    
+    // Image settings for current selection (scaling/anchor/interval).
+    sel_scaling_idx: usize,       // index into SCALING_OPTS
+    sel_anchor_idx: usize,        // index into ANCHOR_OPTS  
+    sel_interval_mins: u32,       // slideshow interval in minutes
+    
     // Outputs + daemon state.
     outputs: Vec<(String, u32, u32)>,
     assignments: std::collections::HashMap<String, Assign>,
@@ -144,6 +149,12 @@ struct AppState {
     /// avoids re-decoding a broken image every frame.
     preview_note: Option<(PathBuf, String)>,
 }
+
+/// Available scaling modes (matches CLI --scaling).
+const SCALING_OPTS: [&str; 4] = ["cover", "fit", "stretch", "tile"];
+
+/// Available anchor points (matches CLI --anchor).
+const ANCHOR_OPTS: [&str; 5] = ["middle", "top", "bottom", "left", "right"];
 
 struct PreviewData {
     protocol: ratatui_image::protocol::Protocol,
@@ -177,6 +188,10 @@ impl AppState {
         // Terminal graphics availability for previews; false => text fallback.
         let has_graphics = ratatui_image::picker::Picker::from_query_stdio().ok().is_some();
 
+        // Capture image settings from config before it's moved into state.
+        let initial_scaling_idx = SCALING_OPTS.iter().position(|&s| s == cfg.image_scaling).unwrap_or(0);
+        let initial_anchor_idx = ANCHOR_OPTS.iter().position(|&a| a == cfg.image_anchor).unwrap_or(0);
+
         let mut st = Self {
             cfg,
             focus: Focus::EffectList,
@@ -192,6 +207,11 @@ impl AppState {
             image_sel: 0,
             top_images: 0,
             prompt: None,
+            
+            sel_scaling_idx: initial_scaling_idx,      // cover (default)
+            sel_anchor_idx: initial_anchor_idx,        // middle (default)  
+            sel_interval_mins: 30,                     // default slideshow interval
+            
             outputs,
             assignments,
             sel_output: 0,
@@ -204,6 +224,7 @@ impl AppState {
             preview: None,
             preview_note: None,
         };
+        
         st.rebuild_items();
         st.seed_params_for_current_effect();
         Ok(st)
@@ -558,8 +579,14 @@ fn event_loop(state: &mut AppState, terminal: &mut Terminal<CrosstermBackend<io:
             KeyCode::Char('i') if state.focus == Focus::Images => {
                 state.prompt = Some(Prompt { add_source: false, buf: String::new() });
             }
-
+            
+            // Image settings cycling when in Images section.
+            KeyCode::Char('s') if state.focus == Focus::Images => cycle_scaling(state),
+            KeyCode::Char('a') if state.focus == Focus::Images => cycle_anchor(state),
+            KeyCode::Char('t') if state.focus == Focus::Images => cycle_interval(state), // 't' for time
+            
             // Output target cycle / fps cap / manual refresh — global.
+
             KeyCode::Char('o') => cycle_output(state, 1),
             KeyCode::Char('f') => state.fps_idx = (state.fps_idx + 1) % FPS_OPTS.len(),
             KeyCode::Char('r') => match query_daemon() {
@@ -665,16 +692,30 @@ fn submit_prompt(state: &mut AppState) {
 /// source folder => slideshow (default interval); image => plain wallpaper.
 fn apply_entry(state: &mut AppState) {
     match state.items.get(state.image_sel).cloned() {
-        Some(ImageItem::Source(dir)) => apply(
-            state,
-            &format!(
-                "{{\"kind\":\"folder\",\"dir\":{},\"interval_secs\":{}}}",
-                serde_json::Value::String(dir.display().to_string()),
-                blackwall_core::config::Assignment::DEFAULT_SLIDESHOW_SECS
-            ),
-        ),
+        Some(ImageItem::Source(dir)) => {
+            // Use current interval setting for folders.
+            let interval_secs = (state.sel_interval_mins as u64) * 60;
+            
+            apply(
+                state,
+                &format!(
+                    "{{\"kind\":\"folder\",\"dir\":{},\"interval_secs\":{}}}",
+                    serde_json::Value::String(dir.display().to_string()),
+                    interval_secs
+                ),
+            );
+        }
         Some(ImageItem::Image(p)) => {
-            apply(state, &format!("{{\"kind\":\"image\",\"path\":{}}}", serde_json::Value::String(p.display().to_string())));
+            // Include scaling and anchor settings.
+            let scaling = SCALING_OPTS[state.sel_scaling_idx];
+            let anchor = ANCHOR_OPTS[state.sel_anchor_idx];
+            
+            apply(state, &format!(
+                "{{\"kind\":\"image\",\"path\":{},\"scaling\":{},\"anchor\":{}}}",
+                serde_json::Value::String(p.display().to_string()),
+                serde_json::json!(scaling),
+                serde_json::json!(anchor)
+            ));
         }
         None => state.status = "no sources yet — press - to add a wallpaper folder".into(),
     }
@@ -746,6 +787,57 @@ fn flush_params_debounce(state: &mut AppState) {
         state.params_dirty_at = None;
         apply_effect(state);
     }
+}
+
+// ---------------------------------------------------------------- image settings ---
+
+/// Cycle through scaling modes and persist to config.
+fn cycle_scaling(state: &mut AppState) {
+    state.sel_scaling_idx = (state.sel_scaling_idx + 1) % SCALING_OPTS.len();
+    let new_val = SCALING_OPTS[state.sel_scaling_idx].to_string();
+    
+    if state.cfg.image_scaling != new_val {
+        state.cfg.image_scaling = new_val.clone();
+        // Persist to config.toml so choice sticks across restarts.
+        match state.cfg.save() {
+            Ok(()) => state.status = format!("scaling set to {new_val}"),
+            Err(e) => state.status = format!("scaling changed but write failed: {e}"),
+        }
+    } else {
+        state.status = format!("scaling: {}", SCALING_OPTS[state.sel_scaling_idx]);
+    }
+}
+
+/// Cycle through anchor points and persist to config.
+fn cycle_anchor(state: &mut AppState) {
+    state.sel_anchor_idx = (state.sel_anchor_idx + 1) % ANCHOR_OPTS.len();
+    let new_val = ANCHOR_OPTS[state.sel_anchor_idx].to_string();
+    
+    if state.cfg.image_anchor != new_val {
+        state.cfg.image_anchor = new_val.clone();
+        // Persist to config.toml so choice sticks across restarts.
+        match state.cfg.save() {
+            Ok(()) => state.status = format!("anchor set to {new_val}"),
+            Err(e) => state.status = format!("anchor changed but write failed: {e}"),
+        }
+    } else {
+        state.status = format!("anchor: {}", ANCHOR_OPTS[state.sel_anchor_idx]);
+    }
+}
+
+/// Cycle through slideshow intervals (only relevant for folder sources).
+fn cycle_interval(state: &mut AppState) {
+    // Common interval options in minutes.
+    const INTERVALS_MINS: [u32; 7] = [5, 10, 15, 20, 30, 45, 60];
+    
+    let cur_idx = match INTERVALS_MINS.iter().position(|&m| m == state.sel_interval_mins) {
+        Some(i) => i,
+        None => 4, // default to 30 if not found
+    };
+    let next_idx = (cur_idx + 1) % INTERVALS_MINS.len();
+    state.sel_interval_mins = INTERVALS_MINS[next_idx];
+    
+    state.status = format!("slideshow interval: {}m", state.sel_interval_mins);
 }
 
 // ------------------------------------------------------------------- ui ------
@@ -948,9 +1040,24 @@ fn render_images_list(f: &mut Frame, area: Rect, state: &mut AppState) {
         true => " images ".to_string(),
         false => format!(" images  ({} sources) ", state.cfg.image_dirs.len()),
     };
+    
+    // Build a status line showing current image settings when relevant items are selected.
+    let mut settings_hint = vec![Span::styled(" Enter apply", Style::default())];
+    if !state.items.is_empty() && matches!(state.items.get(clamp_cursor(state.image_sel, state.items.len())), Some(ImageItem::Image(_))) {
+        settings_hint.push(Span::raw(" | "));
+        settings_hint.push(Span::styled(format!("scaling: {}", SCALING_OPTS[state.sel_scaling_idx]), Style::default().fg(Color::Cyan)));
+        settings_hint.push(Span::raw("  "));
+        settings_hint.push(Span::styled(format!("anchor: {}", ANCHOR_OPTS[state.sel_anchor_idx]), Style::default().fg(Color::Yellow)));
+        settings_hint.push(Span::styled(" (s/a cycle)", Style::default().dim()));
+    } else if !state.items.is_empty() && matches!(state.items.get(clamp_cursor(state.image_sel, state.items.len())), Some(ImageItem::Source(_))) {
+        settings_hint.push(Span::raw(" | "));
+        settings_hint.push(Span::styled(format!("interval: {}m", state.sel_interval_mins), Style::default().fg(Color::Magenta)));
+        settings_hint.push(Span::styled(" (t cycle)", Style::default().dim()));
+    }
+    
     let para = Paragraph::new(lines).block(
         panel_border(&title, state.focus == Focus::Images)
-            .title_bottom(Line::from(Span::styled(" Enter apply  - add source  Del remove source ", Style::default().fg(Color::DarkGray)))),
+            .title_bottom(Line::from(settings_hint)),
     );
     f.render_widget(para, area);
 }
@@ -1076,16 +1183,26 @@ fn render_preview(f: &mut Frame, area: Rect, state: &mut AppState) {
             let title = format!(" {label} ");
             let block = preview_border(state, &title);
             let inner = block.inner(area);
+            
+            // Render the image filling as much of the available space as possible.
+            // Reserve 2 rows at bottom only if we have info text to display there.
+            let img_height = if !data.info.is_empty() { 
+                inner.height.saturating_sub(2) 
+            } else { 
+                inner.height 
+            };
+            
             f.render_widget(&block, area);
             use ratatui_image::Image as RatatuiImageWidget;
-            // Leave the bottom line for file info; clip into the frame so a
-            // shrunken terminal can never produce out-of-bounds render math.
-            let img_h = data.built_for.1.saturating_sub(2).max(1);
-            if let Some(r) = clip_rect(Rect { x: inner.x, y: inner.y, width: data.built_for.0.max(1), height: img_h }, area) {
+            
+            // Clip into the frame so a shrunken terminal can never produce out-of-bounds render math.
+            if let Some(r) = clip_rect(Rect { x: inner.x, y: inner.y, width: inner.width.max(1), height: img_height.max(1) }, area) {
                 f.render_widget(RatatuiImageWidget::new(&data.protocol), r);
             }
+            
+            // Display info line if present (at bottom).
             if !data.info.is_empty() {
-                if let Some(r) = clip_rect(Rect { x: inner.x, y: inner.y + img_h, width: data.built_for.0.max(1), height: 1 }, area) {
+                if let Some(r) = clip_rect(Rect { x: inner.x, y: inner.y + img_height, width: inner.width.max(1), height: 1 }, area) {
                     f.render_widget(Paragraph::new(Line::from(Span::styled(&data.info, Style::default().dim()))), r);
                 }
             }
@@ -1105,7 +1222,8 @@ fn inner_of(area: Rect) -> Rect {
 
 /// Dimensions line for an image file (decode only — no protocol encoding).
 fn file_info(path: &Path) -> Result<String, String> {
-    let frames = blackwall_core::images::decode(path).map_err(|e| e.to_string())?;
+    // Use lightweight decoder: just frame 0, prevents UI freezes on large animations.
+    let frames = blackwall_core::images::decode_first_frame_only(path).map_err(|e| e.to_string())?;
     Ok(frames_line(&frames))
 }
 
@@ -1120,7 +1238,8 @@ fn frames_line(frames: &blackwall_core::images::ImageFrames) -> String {
 
 /// Decode frame 0 of an image file and encode it for the terminal's protocol.
 fn build_preview(path: &Path, area: Rect) -> Result<PreviewData, String> {
-    let frames = blackwall_core::images::decode(path).map_err(|e| e.to_string())?;
+    // Use lightweight first-frame decoder to keep UI responsive even with large animations.
+    let frames = blackwall_core::images::decode_first_frame_only(path).map_err(|e| e.to_string())?;
     let info = frames_line(&frames);
 
     let rgba = image::RgbaImage::from_raw(frames.width, frames.height, frames.rgba[..frames.width as usize * frames.height as usize * 4].to_vec())
@@ -1128,12 +1247,11 @@ fn build_preview(path: &Path, area: Rect) -> Result<PreviewData, String> {
     let dyn_img = image::DynamicImage::ImageRgba8(rgba);
 
     let picker = ratatui_image::picker::Picker::from_query_stdio().map_err(|e| e.to_string())?;
-    let fs = picker.font_size();
-    // Target size in cells within the given inner area.
-    let cols = ((area.width as u32 / fs.width.max(1) as u32).max(1)) as u16;
-    let rows = ((area.height.saturating_sub(2) as u32 / fs.height.max(1) as u32).max(1)) as u16;
-    let size = ratatui::layout::Size::new(cols, rows);
+    
+    // Target the full available cell grid area (minus border), letting ratatui-image handle proper scaling.
+    let size = ratatui::layout::Size::new(area.width, area.height);
 
+    // Resize::Fit(None) maintains aspect ratio while filling as much of the target as possible.
     let protocol = picker.new_protocol(dyn_img, size, ratatui_image::Resize::Fit(None)).map_err(|e| e.to_string())?;
     Ok(PreviewData { protocol, built_for: (area.width, area.height), info })
 }
@@ -1243,7 +1361,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
     let hint = match state.focus {
         Focus::EffectList => "Enter apply effect",
         Focus::Params => "←→ adjust (live) · Enter apply",
-        Focus::Images => "- add source · Del remove · i path · Enter apply",
+        Focus::Images => "- add source · Del remove · i path · s/a/t settings · Enter apply",
         Focus::Settings => "",
         Focus::Outputs => "↑↓ pick target output",
     };
@@ -1343,6 +1461,11 @@ mod tests {
             image_sel: 0,
             top_images: 0,
             prompt: None,
+            
+            sel_scaling_idx: 0,      // cover (default)
+            sel_anchor_idx: 0,       // middle (default)  
+            sel_interval_mins: 30,   // default slideshow interval
+            
             outputs: vec![("DP-1".into(), 2560, 1440)],
             assignments,
             sel_output: 0,

@@ -60,6 +60,44 @@ pub fn decode(path: &Path) -> Result<ImageFrames, EngineError> {
     }
 }
 
+/// Decode ONLY the first frame of an image (lightweight for TUI previews).
+/// For animated formats this returns just frame 0; for stills it's identical to full decode.
+/// This prevents UI freezes when browsing folders with large animations.
+pub fn decode_first_frame_only(path: &Path) -> Result<ImageFrames, EngineError> {
+    let path = std::path::PathBuf::from(crate::config::expand_tilde(&path.to_string_lossy()));
+
+    use std::io::Read;
+    let mut magic = [0u8; 12];
+    let n = File::open(&path)
+        .map_err(|e| EngineError(format!("cannot open '{}': {e}", path.display())))?
+        .read(&mut magic)
+        .unwrap_or(0);
+
+    #[derive(PartialEq)]
+    enum Fmt { Png, Jpeg, Gif, Webp }
+    let fmt = if n >= 4 && magic.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some(Fmt::Png) // \x89PNG
+    } else if n >= 3 && magic.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(Fmt::Jpeg)
+    } else if n >= 4 && magic.starts_with(b"GIF8") {
+        Some(Fmt::Gif) // GIF87a / GIF89a
+    } else if n >= 12 && magic.starts_with(b"RIFF") && magic[8..12] == *b"WEBP" {
+        Some(Fmt::Webp)
+    } else {
+        None
+    };
+
+    match fmt {
+        Some(Fmt::Gif) => decode_gif_first_frame(&path),
+        Some(Fmt::Webp) => decode_webp_first_frame(&path),
+        Some(Fmt::Png) | Some(Fmt::Jpeg) => decode_still(&path), // stills are always single-frame anyway
+        None => Err(EngineError(format!(
+            "unsupported image '{}': not a png/jpeg/gif/webp file",
+            path.display()
+        ))),
+    }
+}
+
 fn decode_still(path: &Path) -> Result<ImageFrames, EngineError> {
     let img = image::open(path).map_err(|e| EngineError(format!("image decode failed: {e}")))?;
     let rgba = img.to_rgba8();
@@ -71,6 +109,53 @@ fn decode_still(path: &Path) -> Result<ImageFrames, EngineError> {
         frame_count: 1,
         durations_ms: vec![0],
     })
+}
+
+/// Decode only the first frame of an animated GIF (for TUI previews).
+/// For stills or single-frame GIFs this is identical to full decode.
+fn decode_gif_first_frame(path: &Path) -> Result<ImageFrames, EngineError> {
+    let file = File::open(path).map_err(|e| EngineError(format!("gif open failed: {e}")))?;
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut dec = opts
+        .read_info(BufReader::new(file))
+        .map_err(|e| EngineError(format!("gif init: {e}")))?;
+
+    let cw = u32::from(dec.width());
+    let ch = u32::from(dec.height());
+    if cw == 0 || ch == 0 {
+        return Err(EngineError("gif has zero canvas size".into()));
+    }
+
+    // Read just one frame and composite it onto a blank canvas.
+    let mut canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
+    
+    if let Some(frame) = dec.read_next_frame().map_err(|e| EngineError(format!("gif frame: {e}")))? {
+        if !frame.needs_user_input {
+            // Blit the frame onto the canvas, honouring alpha.
+            let fw = u32::from(frame.width).min(cw);
+            let fh = u32::from(frame.height).min(ch);
+            let ox = u32::from(frame.left);
+            let oy = u32::from(frame.top);
+            let src = &frame.buffer;
+            
+            for y in 0..fh {
+                let sy = (oy + y) as usize;
+                if sy >= ch as usize { break; }
+                for x in 0..fw {
+                    let sx = (ox + x) as usize;
+                    if sx >= cw as usize { continue; }
+                    let s_off = (y * fw as u32 + x) as usize * 4;
+                    if s_off + 4 > src.len() { continue; }
+                    if src[s_off + 3] == 0 { continue; } // transparent: keep below
+                    let d_off = (sy * cw as usize + sx) * 4;
+                    canvas[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+        }
+    }
+
+    Ok(ImageFrames { width: cw, height: ch, rgba: canvas, frame_count: 1, durations_ms: vec![0] })
 }
 
 fn decode_gif(path: &Path) -> Result<ImageFrames, EngineError> {
@@ -212,6 +297,34 @@ fn decode_webp(path: &Path) -> Result<ImageFrames, EngineError> {
 
     Ok(ImageFrames { width: w, height: h, rgba: frames.concat(), frame_count: frames.len(), durations_ms: durations })
 }
+
+/// Decode only the first frame of an animated WebP (for TUI previews).
+fn decode_webp_first_frame(path: &Path) -> Result<ImageFrames, EngineError> {
+    let file = BufReader::new(
+        File::open(path).map_err(|e| EngineError(format!("webp open failed: {e}")))?,
+    );
+    let mut dec = image_webp::WebPDecoder::new(file)
+        .map_err(|e| EngineError(format!("webp decode failed: {e:?}")))?;
+
+    let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 {
+        return Err(EngineError("webp has zero size".into()));
+    }
+    let bpp = if dec.has_alpha() { 4 } else { 3 };
+
+    // Read just the first frame.
+    let mut raw = vec![0u8; dec.output_buffer_size().ok_or_else(|| EngineError("webp buffer overflow".into()))?];
+    dec.read_image(&mut raw).map_err(|e| EngineError(format!("webp frame: {e:?}")))?;
+
+    Ok(ImageFrames {
+        width: w,
+        height: h,
+        rgba: webp_normalize(&raw, bpp),
+        frame_count: 1,
+        durations_ms: vec![0],
+    })
+}
+
 
 /// Dev diagnostic: dump each decoded frame as a PNG into /tmp/opencode/frames-dump.
 #[test]
