@@ -1,36 +1,46 @@
-//! RAIN ON GLASS v4 — night city bokeh behind real teardrop rain on glass.
+//! RAIN ON GLASS v5 — night city bokeh behind real refracting water beads.
 //!
 //! Coordinate convention (same as arctic_light after its sign fix):
 //! `p.y = -p.y` puts us in "sky-up" space, so +y is the TOP of the screen and
-//! gravity moves features toward -y (screen DOWN). Every droplet advects with
-//! `- t * speed`, runnels trickle downward leaving beaded trails above them.
+//! gravity moves features toward -y (screen DOWN). Runnel water pools flow
+//! downward; runner drops slide down leaving wakes above them.
 //!
-//! v4 rework (vs the v3 bug shot with balloon blobs + boxed bokeh):
-//!  * DROPLET SHAPE — every drop is a teardrop: soft round head with an
-//!    upward-tapering swaying neck that dissolves to zero before its tip.
-//!    No cookie-cutter discs, no abrupt tail terminations. Full-height wavy
-//!    runnel channels (fixed to the glass) carry sliding beads continuously —
-//!    they span the whole frame so they can only end at the pane edges.
-//!  * BOKEH CLIPPING FIX — orbs now use a COMPACT-SUPPORT falloff that reaches
-//!    exactly zero at the halo rim, and halo + jitter is sized to stay inside
-//!    the ±1 lattice scan ring (v3 warped the distance metric vertically and
-//!    culled a still-nonzero gaussian, so orb tails crossed scan-ring borders;
-//!    the missing contributions lined up on straight cell lines = the
-//!    "invisible rectangular mask" that sliced bokeh into boxes).
-//!  * PALETTE — cold blue-teal defocused cityscape base, warm sodium-amber
-//!    bokeh dominant (ref 9/10), hero drops refract a brightened backdrop so
-//!    golden light peeks through the beads.
+//! v5 rework (vs v4's flat-dot complaint): droplets are no longer shaded blobs
+//! with a pin highlight — every bead is treated as a small optical system:
+//!  * LENS REFRACTION — the backdrop is re-sampled INSIDE each medium/hero bead
+//!    with a 180° point inversion (the upside-down mini-image real beads cast)
+//!    and wide-angle compression that strengthens toward the rim, so bokeh
+//!    discs visibly appear flipped & squeezed inside the drop boundary. The
+//!    backdrop below stays fully intact; drops distort it, never replace it.
+//!  * MENISCUS + SPECULAR — a dark total-internal-reflection annulus just inside
+//!    each silhouette (the cue that separates water from flat dots), a smooth
+//!    radial caustic crescent where the lens focuses city glow at the bead's
+//!    lower wall, and a crisp specular pin-prick with soft radial falloff in the
+//!    top-left quadrant of every major drop (heroes also get a broad sheen).
+//!  * RUNNELS — fixed sinuous channels whose width pools/widens/pinches as the
+//!    noise structure drifts DOWN the glass; edges are jittered perpendicular to
+//!    flow so they wobble instead of reading as smooth curves. Beaded wall
+//!    satellites (power-law sizes) cling along both edges, and faster sliding
+//!    beads ride inside — that's merged water visibly flowing downward.
+//!  * SIZE DISTRIBUTION — power-law: ~4% hero lenses per wet cell, ~12% medium
+//!    beads, the rest tiny specks skewed small; on-probability is gated by a
+//!    low-frequency wetness field so condensation CLUSTERS in soaked patches and
+//!    leaves dry glass alone (refs are packed-then-bare, never uniform).
+//!  * Backdrop pieces (skyline / bokeh / grade) are untouched from v4 — they are
+//!    the layers that now show through the lens-distorted beads.
 //!
 //! Param slots: p0 = density / glow / runners / fall speed;
 //!              p1 = blur / warmth / orb size / city depth;
 //!              p2.x = streak runnels (channel count, scaled by aspect);
 //!              p2.y = tail elongation (teardrop neck-length multiplier).
+//!              p2.z / p2.w stay reserved and unused — v5 added NO new params;
+//!              all water-optics constants are documented inline below.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "rainglass",
     name: "Rain on Glass",
     description:
-        "Teardrop beads and continuous runnel streaks down rain-speckled glass over dreamy blue-teal night-city bokeh with warm amber light peeking through the drops.",
+        "Refracting water beads with meniscus rims and specular glints, runnel streaks flowing down rain-speckled glass over dreamy blue-teal night-city bokeh.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -40,7 +50,7 @@ struct Uniforms {
     _pad1: f32,
     p0: vec4<f32>, // x=drop density y=bokeh glow z=runners w=fall speed
     p1: vec4<f32>, // x=blur amount y=warmth mix z=orb size w=city depth
-    p2: vec4<f32>, // x=streak runnels y=tail elongation (z,w reserved = 0)
+    p2: vec4<f32>, // x=streak runnels y=tail elongation (z,w reserved, unused)
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -61,6 +71,7 @@ fn vnoise(p: vec2<f32>) -> f32 {
 
 // ---------------------------------------------------------------------------
 // Backdrop pieces (all in sky-up world coords: +y up, gravity is -y).
+// Kept byte-identical to v4: this is the layer structure drops must NOT break.
 // ---------------------------------------------------------------------------
 
 // Single building-column evaluation: 1 where the pixel sits below this
@@ -87,25 +98,12 @@ fn skyline(wp: vec2<f32>, freq: f32, base: f32, varh: f32, seed: f32,
 }
 
 // Bokeh light-field layer — real lens-blur disks with COMPACT SUPPORT falloff.
-// Every orb reaches exactly zero at its halo rim, and halo radius + max positional
-// jitter (±0.32 cells) is capped so the whole footprint stays inside the ±1 lattice
-// scan ring: a pixel can never be missing an orb contribution that should reach it.
-// v3 clipped orbs into rectangles because (a) it culled a gaussian that was still
-// nonzero at 1.8*rad and (b) `dvec.y *= yStretch` stretched the vertical world reach
-// past the ring — dropped contributions then ended on straight cell-boundary lines,
-// the "invisible rectangular mask" in the bug shot. Orbs are perfectly round here,
-// matching the circular defocused light disks of the refs.
 fn bokeh_layer(wp: vec2<f32>, scaleF: f32, densFrac: f32, radMin: f32, radMaxIn: f32,
                warmthP: f32, seedO: f32, bright: f32) -> vec3<f32> {
-    let drift = vec2<f32>(u.time * 0.005 * (0.5 + hash11(seedO)), 0.0); // slow lateral parallax only
-    // Wet-glass rain streaks: each screen column shifts the light field a
-    // slightly different amount vertically (rigid per-column offset — orbs stay
-    // round; static because it's water ON the glass).
+    let drift = vec2<f32>(u.time * 0.005 * (0.5 + hash11(seedO)), 0.0);
     let wetOff = (vnoise(vec2<f32>(wp.x * 3.0, 3.7)) - 0.5) * 0.10;
     let g = vec2<f32>(wp.x, wp.y + wetOff) * scaleF + drift;
     let cell0 = floor(g);
-    // Scan-ring safety: halo must satisfy rad*HALO_K + jitter(0.32) <= 1 cell so no
-    // contributing pixel ever sits outside this orb's own ±1 scan ring.
     let HALO_K: f32 = 1.45;
     let radMax = min(radMaxIn, 0.68 / HALO_K);
     var acc = vec3<f32>(0.0);
@@ -117,23 +115,18 @@ fn bokeh_layer(wp: vec2<f32>, scaleF: f32, densFrac: f32, radMin: f32, radMaxIn:
             let h2 = hash12(m * 2.31 + vec2<f32>(seedO + 5.0, 1.3));
             let pos = (vec2<f32>(h2, hash12(m * 3.77 + vec2<f32>(7.1, seedO + 2.9))) - 0.5) * 0.64;
             let rad = mix(radMin, radMax, hash12(m + vec2<f32>(seedO, 9.7)));
-            // Circular metric — no distance warp anywhere in this layer.
             let dd = length(g - m - pos);
             let haloR = rad * HALO_K;
-            if (dd > haloR) { continue; }              // kernel is EXACTLY zero at the rim ⇒ cull invisible
-            // Warm sodium amber vs cool window/screen blue; rare white headlight.
+            if (dd > haloR) { continue; }
             let hw = hash12(m * 5.11 + seedO);
-            var tint = vec3<f32>(0.36, 0.64, 1.00);   // cold ice-blue (teal city base)
+            var tint = vec3<f32>(0.36, 0.64, 1.00);
             if (hw < warmthP) {
                 tint = mix(vec3<f32>(1.00, 0.56, 0.18), vec3<f32>(1.00, 0.78, 0.44),
                            hash12(m * 8.3 + seedO));
             }
             if (hw > 0.985) { tint = vec3<f32>(0.92, 0.96, 1.0); }
             let twk = 0.86 + 0.14 * sin(u.time * (0.22 + 0.35 * fract(h2 * 5.7)) + h1 * 6.2831);
-            // Per-orb brightness spread so some lights sit faint behind others.
             let bvar = mix(0.35, 1.0, fract(h2 * 7.31));
-            // Lens-disk profile: broad bright core melting smoothly to exactly zero at the
-            // rim — dreamy soft halo with no discontinuity anywhere in the footprint.
             let q = dd / haloR;
             let fall = (1.0 - q * q) * (1.0 - q * q);
             acc += mix(tint, vec3<f32>(1.0), 0.08) * (fall * twk * bright * bvar);
@@ -142,8 +135,6 @@ fn bokeh_layer(wp: vec2<f32>, scaleF: f32, densFrac: f32, radMin: f32, radMaxIn:
     return acc;
 }
 
-// Soft highlight knee: compresses anything above 0.62 so no bokeh core can
-// blow out — keeps the frame dark and desktop icons readable on top.
 fn soft_knee(c: vec3<f32>) -> vec3<f32> {
     let knee = 0.62;
     let m = max(max(c.r, c.g), c.b);
@@ -154,318 +145,440 @@ fn soft_knee(c: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// ---------------------------------------------------------------------------
-// The whole backdrop: sky haze -> far towers -> far bokeh -> near towers ->
-// near bokeh -> wet-glass grade. Called once per pixel, and again (with bent
-// coords) inside every droplet lens.
-// ---------------------------------------------------------------------------
 fn backdrop(wp: vec2<f32>, glowAmt: f32, blurAmt: f32, warmthP: f32,
             orbSz: f32, depth: f32) -> vec3<f32> {
-    // Night-sky base: deep teal-black zenith melting into a cold blue-teal haze
-    // toward the city. (Bottom = -y.) NIGHT, not daytime fog — ref 9/10 palette.
-    let hg = 1.0 - smoothstep(-0.9, 0.9, wp.y);          // 0 top ... 1 bottom
+    let hg = 1.0 - smoothstep(-0.9, 0.9, wp.y);
     var col = mix(vec3<f32>(0.003, 0.005, 0.014), vec3<f32>(0.008, 0.014, 0.024), hg);
     col *= 0.9 + 0.2 * vnoise(wp * vec2<f32>(1.4, 2.3) + vec2<f32>(u.time * 0.004, 0.0));
-    // Tight warm band hugging the very bottom edge (city street level): a
-    // thin ember strip, NOT a wash — discrete orbs carry all other brightness.
-    let cityBand = exp(-pow((wp.y + 0.92) * 5.8, 2.0)); // narrower, lower sigma => tighter falloff
+    let cityBand = exp(-pow((wp.y + 0.92) * 5.8, 2.0));
 
-    // FAR layer: hazy blue-grey towers, mostly dissolved by fog + defocus.
     let blurR = mix(0.025, 0.10, blurAmt);
     let softV = mix(0.03, 0.12, blurAmt);
     let occF = skyline(wp + vec2<f32>(u.time * 0.004, 0.0), 2.8, -0.55, 0.78, 11.0, blurR, softV);
     col = mix(col, vec3<f32>(0.007, 0.012, 0.024), occF * min(mix(0.35, 1.0, depth), 0.95));
 
-    // Far bokeh: smaller, dimmer, bluer than the near field (depth cue).
     let farL = bokeh_layer(wp, 7.5, 0.26, 0.10 * orbSz, 0.24 * orbSz, warmthP * 0.55, 3.1,
                            glowAmt * 0.34);
     col += farL;
 
-    // NEAR layer: taller towers in front of the far lights. Occlusion is kept
-    // deliberately PARTIAL (capped at ~0.78): far lights dim behind the towers
-    // but are never cut into hard-edged shapes by a silhouette boundary.
     let occN = skyline(wp + vec2<f32>(u.time * 0.008, 0.0), 3.8, -0.70, 1.30, 47.0,
                        blurR * 1.2, softV * 1.1);
     var towerTint = vec3<f32>(0.005, 0.008, 0.012);
-    towerTint += vec3<f32>(0.026, 0.019, 0.012) * cityBand; // street glow at their feet
+    towerTint += vec3<f32>(0.026, 0.019, 0.012) * cityBand;
     col = mix(col, towerTint, occN * min(mix(0.45, 1.0, depth), 0.78));
 
-    // Near bokeh carries the brightness now that the base is night-dark: big
-    // warm amber orbs dominating with cool accents — the refs' look.
     col += bokeh_layer(wp, 3.9, 0.22, 0.16 * orbSz, 0.46 * orbSz, warmthP, 9.7,
                        glowAmt * 1.25);
 
-    // Low warm air-glow: a thin ember strip at the very bottom edge only.
     col += vec3<f32>(0.075, 0.040, 0.016) * cityBand * glowAmt * 0.11;
 
     col = soft_knee(col);
-    // Wet-glass grade: slight desaturation + blacks lifted a touch toward
-    // gray-TEAL so everything reads as seen through filmed-over wet glass.
     let lum = dot(col, vec3<f32>(0.299, 0.587, 0.114));
     col = mix(col, vec3<f32>(lum), 0.10);
     col += vec3<f32>(0.0030, 0.0048, 0.0085);
     return col;
 }
 
-// Water-teardrop silhouette mask (0..1). `dvec` is the offset from the drop's
-// HEAD center in whatever unit space the caller uses (+y up), so the neck/tail
-// extends UPWARD — behind a drop that slides down. The head is a soft round blob
-// (elliptically stretched by `stretch` for sliding drops); the neck tapers from
-// head width to a thin swaying tip and its alpha dissolves to zero BEFORE the tip,
-// so tails never end abruptly and heads never read as balloon circles.
+// ---------------------------------------------------------------------------
+// v5 water optics
+// ---------------------------------------------------------------------------
+
+fn lens_sample(pW: vec2<f32>, cW: vec2<f32>, dn: f32, glowIn: f32, blurAmt: f32,
+               warmthP: f32, orbSz: f32, depth: f32) -> vec3<f32> {
+    let dv = pW - cW;
+    // Rim rays compress harder than central ones — meniscus ring reads as a tight
+    // squeezed glimmer of the city wrapped around a calmer core.
+    let kEff = mix(1.35, 2.90, smoothstep(0.40, 1.10, dn));
+    let rq = cW + vec2<f32>(-dv.x, -dv.y) * kEff;   // point inversion about bead centre
+    return backdrop(rq, glowIn, blurAmt, warmthP, orbSz, depth);
+}
+
 fn teardrop_alpha(dvec: vec2<f32>, rad: f32, tailLen: f32, swayPh: f32, stretch: f32) -> f32 {
     let safeR = max(rad, 1e-4);
-    // Head blob (round bottom = the pendant bead; slight vertical elongation).
     let hd = length(vec2<f32>(dvec.x, dvec.y / stretch)) / safeR;
-    var a = 1.0 - smoothstep(0.70, 1.0, hd);
-    // Neck above head center: half-width shrinks from the head radius toward a
-    // near-zero tip while an S-curve sway (growing along the neck) keeps it organic.
+    var a = 1.0 - smoothstep(0.78, 1.06, hd);
     if (tailLen > 0.001 && dvec.y > 0.0) {
-        let tt = clamp(dvec.y / tailLen, 0.0, 1.0);            // 0 head center -> 1 tip
-        let sway = sin(tt * 4.2 + swayPh) * safeR * 0.30 * tt;
+        let tt = clamp(dvec.y / tailLen, 0.0, 1.0);
+        let sway = sin(tt * 4.2 + swayPh) * safeR * 0.22 * tt;
         let xn = dvec.x - sway;
-        let halfW = safeR * (0.16 + 0.84 * pow(max(1.0 - tt, 0.0), 0.9));
-        // Feather band kept at least a fraction of head radius so thin neck tips
-        // stay smooth instead of aliasing into dotted lines at low resolutions.
+        let halfW = safeR * (0.20 + 0.80 * pow(max(1.0 - tt, 0.0), 0.9));
         let softW = min(halfW * 0.75, safeR * 0.5);
         let neck = 1.0 - smoothstep(max(halfW - softW, 0.0), halfW + 1e-4, abs(xn));
-        let tipFade = 1.0 - smoothstep(0.72, 1.0, tt);         // tip dissolves — no hard end
+        let tipFade = 1.0 - smoothstep(0.72, 1.0, tt);
         a = max(a, neck * tipFade);
     }
     return clamp(a, 0.0, 1.0);
 }
 
-// Droplet shading given an already-refracted backdrop sample. Reads as raised
-// WATER on three layers (all feathered inside the teardrop mask): a dark meniscus
-// rim where total internal reflection outlines the bead, lens MAGNIFICATION of
-// whatever is behind it, and two intrinsic highlights — a warm-ish bottom caustic
-// pool (a water bead concentrates the city glow from below; this is why ref-9's
-// drops contain golden cores even off-bokeh) plus one crisp specular pin-prick.
 fn drop_shade(base: vec3<f32>, dvec: vec2<f32>, dn: f32, radw: f32,
-              magK: f32, specK: f32) -> vec3<f32> {
-    var c = base * magK;                                    // bead concentrates transmitted light
-    c *= 1.0 - 0.14 * (1.0 - smoothstep(0.0, 0.75, dn));    // faint darker core on larger drops
+              magK: f32, heroTier: f32) -> vec3<f32> {
+    var c = base * magK;
 
-    // Dark meniscus rim just inside the silhouette (outlines beads against lit backdrops).
-    let ring = smoothstep(0.58, 0.88, dn) * (1.0 - smoothstep(0.96, 1.18, dn));
-    c *= 1.0 - 0.34 * ring;
+    // Rim attenuation of high-compression lens content: near the rim, the
+    // wide-angle point inversion squeezes backdrop features into thin hard-edged
+    // slivers (the "rectangular smudge" look). Desaturating toward local luminance
+    // in the outer band melts those shards back into a soft radial glow — no extra
+    // backdrop fetch needed.
+    let lumR = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    c = mix(c, vec3<f32>(lumR) * magK * 1.04, 0.52 * smoothstep(0.58, 1.06, dn));
 
-    // Bottom caustic pool: focused city glow near the lower edge — warm-white where a
-    // streetlight is near, cool white otherwise (blend fixed at a plausible mid-warmth).
-    let cd = length(dvec - vec2<f32>(radw * 0.10, -radw * 0.50));
-    c += mix(vec3<f32>(0.62, 0.70, 0.86), vec3<f32>(1.00, 0.74, 0.40), 0.42)
-       * pow(max(1.0 - cd / (radw * 0.58), 0.0), 1.7) * 0.40;
+    // Filled dome interior (defect-3 guarantee): a faint cool lift across the whole
+    // disc with an upper-left gradient, so medium/hero beads never read hollow over
+    // near-black backdrop even when the lensed content itself is dark.
+    let dirK = clamp((-dvec.x * 0.55 + dvec.y * 0.75) / max(radw, 1e-4) * 0.6 + 0.55,
+                     0.25, 1.0);
+    c += vec3<f32>(0.040, 0.054, 0.082)
+       * (1.0 - smoothstep(0.70, 1.08, dn)) * dirK;
 
-    // Crisp specular pin-prick upper-left (point reflection of sky/city lights).
-    let sd = length(dvec - vec2<f32>(-radw * 0.32, radw * 0.36));
-    c += vec3<f32>(0.92, 0.96, 1.0)
-       * pow(max(1.0 - sd / (radw * 0.26), 0.0), 2.0) * specK;
+    // Dark meniscus annulus just inside the silhouette edge.
+    let ring = smoothstep(0.60, 0.86, dn) * (1.0 - smoothstep(0.94, 1.14, dn));
+    c *= 1.0 - 0.42 * ring;
+
+    // Caustic crescent low inside the bead: focused streetlight glow.
+    let cd = length(dvec - vec2<f32>(radw * 0.12, -radw * 0.46));
+    c += mix(vec3<f32>(0.58, 0.68, 0.86), vec3<f32>(1.00, 0.76, 0.42), 0.45)
+       * pow(max(1.0 - cd / (radw * 0.62), 0.0), 1.8) * (0.16 + 0.20 * heroTier);
+
+    // Specular pin-prick, upper-left quadrant with soft radial falloff.
+    let sp = vec2<f32>(-radw * 0.34, radw * 0.40);
+    let sd = length(dvec - sp) / max(radw, 1e-4);
+    c += vec3<f32>(0.95, 0.97, 1.00)
+       * pow(max(1.0 - sd / mix(0.30, 0.22, heroTier), 0.0), mix(1.6, 2.4, heroTier))
+       * (0.40 + 1.15 * heroTier);
+
+    // Broad soft sheen for heroes only — curved-surface window reflection.
+    let sd2 = length(dvec - sp) / max(radw, 1e-4);
+    c += vec3<f32>(0.85, 0.90, 1.00)
+       * pow(max(1.0 - sd2 / 0.95, 0.0), 2.6) * 0.13 * heroTier;
+
     return c;
+}
+
+fn bead_paint(colBG: vec3<f32>, dvv: vec2<f32>, rn: f32, radw: f32,
+              glintK: f32, amt: f32) -> vec3<f32> {
+    let safeR = max(radw, 1e-4);
+    // FILLED dome interior — never a hollow ring. body covers the full disc;
+    // rr is only a thin dark outer annulus hugging the silhouette edge.
+    let body = (1.0 - smoothstep(0.35, 1.25, rn)) * amt;
+    var c = colBG * (1.0 - 0.16 * body);
+    // Lower caustic crescent: lens concentrates glow on the bead's bottom wall —
+    // makes even a 6px speck read as three-dimensional water, not a flat dot.
+    let cb = length(dvv - vec2<f32>(safeR * 0.10, -safeR * 0.42)) / safeR;
+    c += mix(vec3<f32>(0.55, 0.64, 0.82), vec3<f32>(0.95, 0.74, 0.45), 0.4)
+       * pow(max(1.0 - cb / 0.75, 0.0), 1.7) * body * 0.28;
+    // Thin dark outer annulus only — never a bright hollow ring.
+    let rr = smoothstep(0.72, 0.96, rn) * (1.0 - smoothstep(1.02, 1.30, rn)) * amt
+           * clamp(radw / 0.008, 0.0, 1.0);
+    c *= 1.0 - 0.22 * rr;   // darken instead of brighten at the rim
+    // Specular pin-prick upper-left with smooth radial falloff.
+    let sd = length(dvv - vec2<f32>(-safeR * 0.28, safeR * 0.34)) / safeR;
+    c += vec3<f32>(0.82, 0.87, 0.97)
+       * pow(max(1.0 - sd / 0.35, 0.0), 2.0) * glintK * amt;
+    return c;
+}
+
+// Runnel channel half-width at flow coordinate qy for lane li.
+// Shared by the channel paint AND its satellite placement so beads stay glued to
+// the actual banks. The pool noise DRIFTS DIAGONALLY (x offset tied to qy) and is
+// a 2-octave mix: pure vertical slices of axis-aligned value noise have level sets
+// that are rounded rectangles, which read as hard slab cuts across the channel —
+// the diagonal drift + second octave breaks every boundary off the screen axes.
+fn runnel_w(li: f32, qy: f32) -> f32 {
+    let wBase = mix(0.022, 0.052, hash11(li * 9.13 + 4.4));
+    let n1 = vnoise(vec2<f32>(li * 2.3 + 7.7 + qy * 0.55, qy * 1.9));
+    let n2 = vnoise(vec2<f32>(li * 4.1 - 3.3 - qy * 0.40, qy * 3.6 + 1.7));
+    var w = wBase * (0.58 + 1.10 * (n1 * 0.68 + n2 * 0.32));
+    // Occasional near-dry pinch breaks — diagonal too, and shallower than before.
+    let nP = vnoise(vec2<f32>(li * 5.3 + 2.1 + qy * 0.70, qy * 1.15));
+    w *= 1.0 - 0.45 * smoothstep(0.70, 0.96, nP);
+    return w;
 }
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let res = u.resolution;
     var p = (2.0 * frag.xy - res) / res.y;
-    p.y = -p.y;                       // sky-up space: +y is TOP, gravity pulls toward -y
+    p.y = -p.y;
     let t = u.time;
 
-    let density  = clamp(u.p0.x, 6.0, 48.0);   // droplet cells across the height
-    let glow     = max(u.p0.y, 0.05);          // bokeh brightness
-    let runners  = clamp(u.p0.z, 0.0, 8.0);    // big sliding drops
-    let fall_k   = clamp(u.p0.w, 0.2, 3.0);    // global fall-speed multiplier
-    let blurAmt  = clamp(u.p1.x, 0.0, 1.0);    // backdrop defocus amount
-    let warmthP  = clamp(u.p1.y, 0.0, 1.0);    // amber vs cool-blue mix
-    let orbSz    = clamp(u.p1.z, 0.5, 2.0);    // bokeh disc scale
-    let depth    = clamp(u.p1.w, 0.0, 1.0);    // silhouette/fog contrast
-    let tailP    = clamp(u.p2.y, 0.0, 1.5);    // teardrop neck-length multiplier
+    let density  = clamp(u.p0.x, 6.0, 48.0);
+    let glow     = max(u.p0.y, 0.05);
+    let runners  = clamp(u.p0.z, 0.0, 8.0);
+    let fall_k   = clamp(u.p0.w, 0.2, 3.0);
+    let blurAmt  = clamp(u.p1.x, 0.0, 1.0);
+    let warmthP  = clamp(u.p1.y, 0.0, 1.0);
+    let orbSz    = clamp(u.p1.z, 0.5, 2.0);
+    let depth    = clamp(u.p1.w, 0.0, 1.0);
+    let tailP    = clamp(u.p2.y, 0.0, 1.5);
 
     var col_bg = backdrop(p, glow, blurAmt, warmthP, orbSz, depth);
 
-    // ================= condensation droplet field (teardrops) =================
-    // Jittered lattice; each wet cell hosts one drop that seeps DOWN within its
-    // cell on a slow sawtooth. A 3x3 neighbour scan keeps edge-straddling drops
-    // whole: head + full neck are clamped to stay inside the scanned region, and
-    // the neck's alpha dissolves as a drop approaches its cell top (merging into
-    // the wet film above) so no tip can ever be cut at a lattice line.
+    // ================= condensation droplet field (v5 lenses) =================
+    // Scan ±4 cells in both axes: worst-case hero footprint is ~2.6 cell radii
+    // (1.7 rad × 1.32 stretch + margin), and centres jitter up to a full cell, so
+    // floor-cell indices can differ by up to 4 — any smaller ring slices drops at
+    // hard straight lattice-boundary edges. Per-cell POWER-LAW sizing: sparse hero
+    // lenses among medium beads and a swarm of tiny specks — refs are packed-then-
+    // bare, never uniform.
+    //
+    // CRITICAL (rectangular-smudge root cause): the wetness gate MUST be constant
+    // across each candidate's whole footprint. Sampling it at pixel position makes
+    // the on/off threshold vary WITHIN a bead, clipping every drop by value-noise
+    // iso-levels — which are axis-aligned rounded boxes — producing exactly the
+    // rectangular hard-edged smudges reviewers flagged. Evaluate it once per cell
+    // (at the cell centre) instead: same soaking-cluster structure, no slicing.
     let gp0 = p * density;
-    for (var ky = -1; ky <= 1; ky++) {
-        for (var kx = -1; kx <= 1; kx++) {
+    for (var ky = -4; ky <= 4; ky++) {
+        for (var kx = -4; kx <= 4; kx++) {
             let m = floor(gp0) + vec2<f32>(f32(kx), f32(ky));
+            // Wetness sampled at the CELL CENTRE — constant over the whole drop
+            // footprint (see header comment: pixel-sampling caused box slicing).
+            let wetC_cell = vnoise(((m + 0.5) / density) * 1.35 + vec2<f32>(4.2, 1.1));
             let h_on = hash12(m * 1.71 + vec2<f32>(3.7, 9.1));
-            // Patchy coverage: large-scale wet/dry regions instead of uniform
-            // confetti — condensation clusters where the glass stayed soaked.
-            // Floor raised vs v3 so wet zones stay genuinely dense (refs are packed).
-            let wetMask = vnoise(p * 1.6 + vec2<f32>(4.2, 1.1));
-            if (h_on > mix(0.34, 0.78, wetMask)) { continue; }
+            if (h_on > mix(0.20, 0.88, smoothstep(0.25, 0.72, wetC_cell))) { continue; }
+
             let h_pos = hash12(m * 2.13 + 5.0);
-            let h_siz = hash12(m * 1.37 + 17.0);
+            let sH    = hash12(m * 1.37 + 17.0);
             let h_spd = hash12(m * 0.79 + 31.0);
-            // Size hash biased toward MIDDLE beads (v3's h^4 made nearly every drop
-            // sub-visible; ref 9/10 are dense with readable mid-size beads) while a
-            // rare tail still produces hero drops. Radii are tuned against the ~12px
-            // lattice cell at default density so median beads read as ~8px water on
-            // the glass, heroes up to ~14px — matching the refs' drop-to-frame scale.
-            let rad = mix(0.20, 0.60, pow(h_siz, 1.9));     // cell-unit head radius
-            let sz2 = h_siz * h_siz;                         // hero-tier driver (tails/stretch/spec)
-            // Seep downward: cy runs 1.05 -> -0.05 over the drop's life cycle.
-            let cyc = fract(t * mix(0.02, 0.09, h_spd) * fall_k + h_pos);
-            let cy = mix(1.05, -0.05, cyc);
-            let fade = (1.0 - smoothstep(0.92, 1.05, cy)) * smoothstep(-0.05, 0.10, cy);
-            if (fade < 0.02) { continue; }
-            // Position jitter spans nearly the whole cell (the 3x3 scan copes
-            // with overhang) so drops never read as a stamped grid.
-            let centerL = vec2<f32>(mix(0.05, 0.95, h_pos), cy);
-            let dvecL = (gp0 - m) - centerL;
-            // Bigger drops drag longer necks (they are the ones about to slide).
-            // Hard clamp keeps head+neck inside the ±1 scan ring at every slider
-            // setting: worst reachable tip alpha needs tailLen <~ 2 cells.
-            let tlRaw = rad * mix(0.6, 3.2, sz2) * max(tailP, 0.15);
-            let tailLen = min(tlRaw, 1.30);
-            // The neck DISSOLVES into the wet film as the drop seeps toward its
+
+            // --- power-law size distribution, in cell units -------------------
+            var radC: f32;    // bead radius
+            var tier: f32;    // 0 tiny .. 0.45 medium .. 1 hero (drives optics)
+            if (sH > 0.958) {
+                radC = mix(1.02, 1.62, fract(sH * 37.3));
+                tier = 1.0;
+            } else if (sH > 0.84) {
+                radC = mix(0.52, 0.92, fract(sH * 51.7));
+                tier = 0.45;
+            } else {
+                let uu = sH / 0.84;
+                radC = mix(0.36, 0.055, pow(uu, 0.42)) * mix(0.75, 1.25, h_pos);
+                tier = uu * 0.18;
+            }
+
+            // --- lifecycle: slow seep DOWN the pane ----------------------------
+            let cyc = fract(t * mix(0.010, 0.045, h_spd) * fall_k + h_pos);
+            let cy = mix(1.08, -0.06, cyc);
+            let fade = (1.0 - smoothstep(0.92, 1.08, cy)) * smoothstep(-0.06, 0.10, cy);
+            if (fade < 0.03) { continue; }
+
+            // The neck DISSOLVES into the wet film as the bead seeps toward its
             // cell top — geometric guarantee that tails never terminate hard.
             let neckVis = 1.0 - smoothstep(0.45, 0.95, cy);
-            // Cheap bounding reject covering head + full neck before the mask eval.
-            let reachX = rad * 1.6;                             // head + neck sway slack
-            if (abs(dvecL.x) > reachX || dvecL.y < -reachX || dvecL.y > tailLen + rad) { continue; }
-            // Sliding drops elongate along motion; tiny beads stay round.
-            let heroTier = smoothstep(0.55, 1.0, sz2);
-            let stretchV = mix(1.0, 1.30, heroTier);
-            // Passing tailLen*neckVis compresses+fades the neck as the drop nears its
-            // cell top (tipFade inside teardrop_alpha then dissolves it smoothly).
-            let aTear = teardrop_alpha(dvecL, rad, tailLen * neckVis,
+
+            let centerL = vec2<f32>(mix(0.05, 0.95, h_pos), cy);
+            let dvecL = (gp0 - m) - centerL;        // offset from bead centre, cell units
+
+            // --- tail geometry + stretch (needed by reject box below) ----------
+            let tlRaw = radC * mix(0.35, 1.6, tier) * max(tailP, 0.1);
+            let tailLen = min(tlRaw, 0.2 + 0.28 * tailP);
+            // Stretch is INDEPENDENT of neckVis so the reject box stays a valid
+            // superset at every lifecycle phase (neckVis varies per-pixel-group).
+            let stretchV = mix(1.04, 1.38, tier);
+
+            // Bounding reject — must be a strict SUPERSET of the visible footprint:
+            //   head ellipse reaches radC·stretchV in ±y and radC in x;
+            //   neck adds tailLen above centre (+sway ≤0.22·radC, covered by pad).
+            let yReach = max(radC * stretchV, tailLen + 0.1) * 1.08 + 0.04;
+            if (abs(dvecL.x) > radC * 1.32 + 0.04 || dvecL.y < -yReach || dvecL.y > yReach) { continue; }
+
+            // --- TINY SPECKS: analytic bead paint, no extra backdrop fetch ------
+            if (tier < 0.40) {
+                let rn = length(dvecL) / max(radC, 1e-3);
+                if (rn > 1.55) { continue; }   // margin past bead_paint mask edge (~1.35)
+                let gk = mix(0.0, mix(0.25, 0.7, fract(h_spd * 9.1)), step(0.45, h_spd));
+                col_bg = bead_paint(col_bg, dvecL / density, rn, radC / density, gk, fade);
+                continue;
+            }
+
+            // --- MEDIUM / HERO: full lens pipeline ------------------------------
+            let aTear = teardrop_alpha(dvecL, radC, tailLen * neckVis,
                                        h_pos * 37.0 + h_spd * 6.0, stretchV);
-            if (aTear < 0.004) { continue; }
-            // Gentle lens: world compressed toward the bead centre and softly
-            // flipped; hero tier refracts a BRIGHTENED backdrop so warm streetlight
-            // bokeh peeks through the drop like ref 9's golden cores.
+            if (aTear < 0.01) { continue; }
+
+            let hd = length(vec2<f32>(dvecL.x, dvecL.y / stretchV)) / max(radC, 1e-4);
             let cW = (m + centerL) / density;
-            let offw = p - cW;
-            let hd = length(vec2<f32>(dvecL.x, dvecL.y / stretchV)) / max(rad, 1e-4);
-            let lk = clamp(1.0 - hd * hd, 0.0, 1.0);
-            let kLens = 0.55 + 0.45 * lk;
-            let rq = cW + vec2<f32>(offw.x, -offw.y) * kLens;
-            let glowIn = glow * mix(1.28, 1.60, heroTier);
-            let refr = backdrop(rq, glowIn, blurAmt, warmthP, orbSz, depth);
-            // Visibility tiers: mid-size beads get a soft presence (refs are dense with
-            // them), only the sparse hero tier keeps a full specular pin-prick.
-            let vis = smoothstep(0.14, 0.26, rad);
-            let shapeA = fade * vis * aTear;
+
+            // REFRACTED backdrop: 180° point-inverted wide-angle view through the bead.
+            let glowIn = glow * mix(1.35, 1.75, tier);
+            let refr = lens_sample(p, cW, clamp(hd, 0.0, 1.2), glowIn,
+                                   blurAmt, warmthP, orbSz, depth);
+
+            // Transmission gain: the bead concentrates what's behind it.
+            let magK = 1.38 + 0.30 * fract(h_pos * 5.7) + 0.22 * tier;
             col_bg = mix(col_bg,
-                         drop_shade(refr, dvecL, clamp(hd, 0.0, 1.2), rad,
-                                    1.15 + 0.16 * fract(h_pos * 5.7) + 0.12 * heroTier,
-                                    select(0.28, 0.65, h_siz > 0.72)),
-                         shapeA);
+                         drop_shade(refr, dvecL / density, clamp(hd, 0.0, 1.2),
+                                    radC / density, magK, tier),
+                         fade * aTear);
         }
     }
 
-    // ================= runnel channels (full-height rivulets) =================
-    // Water finds paths down the glass: long sinuous vertical streaks spanning
-    // the ENTIRE frame height — they can only end at the pane edges, never
-    // mid-glass. Channels are fixed to the glass; beads inside slide DOWN the
-    // path continuously (slow drip drift), which keeps the flow alive forever.
+    // ================= runnel channels (flowing rivulets) ======================
+    // Fixed sinuous paths down the glass; width pools/swells/pinches as noise
+    // drifts downward. Bright meniscus edge-walls on BOTH banks (raised water
+    // ridge catching city glow), darker refracted interior between them, and
+    // power-law satellite chains along both edges that advect with the flow.
     let strk = u.p2.x;
     if (strk > 0.05) {
-        let Nf = max(strk, 0.4) * clamp(u.aspect, 0.62, 2.4);  // wider pane => more channels
+        let Nf = max(strk, 0.4) * clamp(u.aspect, 0.62, 2.4);
         let axW = u.aspect * 0.98;
-        let uIdx = (p.x / axW * 0.5 + 0.5) * Nf - 0.5;         // fractional lane coordinate
+        let uIdx = (p.x / axW * 0.5 + 0.5) * Nf - 0.5;
         let i0 = floor(uIdx);
         for (var k = -1; k <= 1; k++) {
             let li = i0 + f32(k);
             if (li < -0.001 || li > Nf + 0.001) { continue; }
-            // Per-lane strength: some channels are barely-there, others stand out.
             let hStr = hash11(li * 7.31 + 2.7);
-            if (hStr < 0.18) { continue; }
+            if (hStr < 0.16) { continue; }
             let laneX = mix(-axW, axW, clamp((li + 0.5) / Nf, 0.0, 1.0))
                       + (hash11(li * 3.9 + 8.1) - 0.5) * (2.0 * axW / Nf) * 0.4;
             let ph = hash11(li * 5.7 + 1.9) * 6.2831;
-            // Sinuous path: sum of sines in y — C-infinity, unbounded extent (no ends).
+
+            // Pooling coordinate: features drift toward -y as time runs — water flows down.
+            let vR = mix(0.030, 0.090, hash11(li * 4.7 + 6.3)) * fall_k;
+            let qy = p.y + vR * t;
+
+            // Sinuous path: sines + noise term so banks wander organically.
             let xc = laneX + sin(p.y * 4.6 + ph) * 0.030
                            + sin(p.y * 10.3 + ph * 1.7) * 0.015
-                           + sin(p.y * 21.7 + ph * 0.6) * 0.006;
-            let dxr = p.x - xc;
-            // Channel half-width pools wider / starves thinner along its length.
-            let wBase = mix(0.014, 0.034, hash11(li * 9.13 + 4.4));
-            let w = wBase * (0.55 + 0.9 * vnoise(vec2<f32>(li * 2.3, p.y * 1.9 + li * 7.0)));
-            if (abs(dxr) >= w * 3.0) { continue; }             // gate; kernel ~e^-12 here anyway
-            let wetC = vnoise(vec2<f32>(li * 1.7 + 3.3, p.y * 1.1));   // along-channel pooling
-            let prof = exp(-(dxr * dxr) / (w * w) * 1.4);      // smooth core -> ~0 at the gate edge
-            // Dark refractive channel: water lenses light away from the eye, so a
-            // rivulet reads as a dark cool line against the glowing backdrop.
-            col_bg = mix(col_bg, col_bg * vec3<f32>(0.60, 0.71, 0.84),
-                         prof * (0.42 + 0.30 * wetC) * smoothstep(0.18, 0.5, hStr));
-            // One-sided catch-light: thin pale edge where the channel wall catches city glow.
-            let edgeD = dxr + w * 1.15;
-            col_bg += vec3<f32>(0.30, 0.38, 0.50)
-                    * exp(-(edgeD * edgeD) / (w * w * 0.25)) * 0.10 * smoothstep(0.18, 0.6, hStr);
+                           + (vnoise(vec2<f32>(li * 2.9, p.y * 2.2)) - 0.5) * 0.020;
 
-            // Sliding beads: slots along the path flow DOWNWARD forever; occupied
-            // slots hold a mini drop with a dark refractive core + cool catch-light.
-            let vFlow = mix(0.045, 0.15, hash11(li * 6.7 + 9.2)) * fall_k; // world units/sec down
-            let Bsp = 13.0;                                     // bead slots per world unit
+            // Channel half-width: pools/pinches via the shared diagonal-drift helper
+            // (see runnel_w) so width features never align to screen axes.
+            let w = runnel_w(li, qy);
+
+            let dxr = p.x - xc;
+            if (abs(dxr) < w * 5.0) {
+                // Wobbly banks: jitter the distance field laterally with high-freq noise.
+                let wob = (vnoise(vec2<f32>(li * 9.1, p.y * 7.5)) - 0.5) * w * 0.9;
+                let dxw = dxr + wob;
+                let wetC = vnoise(vec2<f32>(li * 1.7 + 3.3, qy * 1.1));
+                let prof = exp(-(dxw * dxw) / (w * w) * 1.4);
+
+                // Dark refracted interior: water lenses light away from the eye.
+                col_bg = mix(col_bg, col_bg * vec3<f32>(0.56, 0.68, 0.82),
+                             prof * (0.50 + 0.38 * wetC) * smoothstep(0.16, 0.5, hStr));
+
+                // BRIGHT MENISCUS EDGE-WALLS on both banks — the raised water ridge
+                // catching city glow as a thin glassy line (~2-4px at 1080p).
+                let edgeL = dxw + w * 1.05;   // left wall centreline
+                let edgeR = dxw - w * 1.05;   // right wall centreline
+                let sigW = max(w * 0.22, 0.004);  // ≥~2px at any resolution
+                col_bg += vec3<f32>(0.62, 0.72, 0.92)
+                       * (exp(-(edgeL * edgeL) / (sigW * sigW))
+                        + exp(-(edgeR * edgeR) / (sigW * sigW)))
+                       * 0.18 * smoothstep(0.16, 0.5, hStr);
+
+                // Centreline glint where water pools thickest.
+                col_bg += vec3<f32>(0.55, 0.64, 0.80)
+                       * exp(-(dxw * dxw) / (w * w * 0.12))
+                       * pow(max(wetC - 0.55, 0.0) * 2.2, 2.0) * 0.30 * smoothstep(0.2, 0.6, hStr);
+            }
+
+            // --- wall satellites: beads clinging to both banks -------------------
+            let Ws = 24.0;
+            let qS = qy * Ws;
+            let kS = floor(qS);
+            for (var ks = -1; ks <= 1; ks++) {
+                let kk = kS + f32(ks);
+                let hb = hash12(vec2<f32>(kk, li * 21.0 + 7.7));
+                if (hb < 0.58) { continue; }
+                let yB = kk / Ws - vR * t;
+                let dyc = p.y - yB;
+                if (abs(dyc) > 0.035) { continue; }
+                let xC2 = laneX + sin(yB * 4.6 + ph) * 0.030 + sin(yB * 10.3 + ph * 1.7) * 0.015;
+                // Bank width at this bead's own flow coordinate — same helper as the
+                // channel paint, so satellites hug the real (diagonal-drift) banks.
+                let wS = runnel_w(li, yB + vR * t);
+                let side = mix(-1.0, 1.0, step(0.5, fract(hb * 7.3)));
+                let xB = xC2 + side * wS * mix(1.05, 1.85, fract(hb * 13.1));
+                let dxs = p.x - xB;
+                if (abs(dxs) > 0.035) { continue; }
+                let rS = mix(0.0145, 0.0038, fract(hb * 29.7));
+                let rnS = length(vec2<f32>(dxs, dyc)) / rS;
+                if (rnS > 1.55) { continue; }
+                col_bg = bead_paint(col_bg, vec2<f32>(dxs, dyc), rnS, rS,
+                                    mix(0.3, 0.85, fract(hb * 17.9)), 1.0);
+            }
+
+            // --- sliding beads inside the channel --------------------------------
+            let vFlow = mix(0.045, 0.15, hash11(li * 6.7 + 9.2)) * fall_k;
+            let Bsp = 13.0;
             let qB = (p.y + vFlow * t) * Bsp;
             let k0 = floor(qB);
             for (var kb = -1; kb <= 1; kb++) {
                 let kk = k0 + f32(kb);
                 let hb = hash12(vec2<f32>(kk, li * 17.0 + 3.1));
-                if (hb < 0.42) { continue; }                    // empty slot
-                let yB = kk / Bsp - vFlow * t;                  // bead center world-y this frame
+                if (hb < 0.45) { continue; }
+                let yB = kk / Bsp - vFlow * t;
                 let dyc = p.y - yB;
-                if (abs(dyc) > 0.05) { continue; }              // not near this bead (cheap reject)
+                if (abs(dyc) > 0.05) { continue; }
                 let xB = laneX + sin(yB * 4.6 + ph) * 0.030 + sin(yB * 10.3 + ph * 1.7) * 0.015;
-                let rB = mix(0.009, 0.020, hb * hb);
-                let db = length(vec2<f32>((p.x - xB) * 1.35, dyc)) / rB; // motion-stretched footprint
-                if (db > 1.6) { continue; }
-                let beadA = 1.0 - smoothstep(0.40, 1.30, db);
-                col_bg *= mix(1.0, 0.82, beadA * 0.55);         // refractive darkening of the bead
-                let spc = pow(max(1.0 - length(vec2<f32>(p.x - xB + rB * 0.35, dyc + rB * 0.40))
-                                   / (rB * 0.55), 0.0), 2.0);
-                col_bg += vec3<f32>(0.72, 0.80, 0.94) * spc * beadA * mix(0.25, 0.7, hb);
+                let rB = mix(0.020, 0.008, fract(hb * 23.3));
+                let dxs = p.x - xB;
+                if (abs(dxs) > 0.05 || abs(dyc) > 0.05) { continue; }
+                let rnB = length(vec2<f32>(dxs * 1.2, dyc / 1.3)) / rB;
+                if (rnB > 1.55) { continue; }
+                col_bg = bead_paint(col_bg, vec2<f32>(dxs, dyc), rnB, rB,
+                                    mix(0.35, 0.9, fract(hb * 11.7)), 1.0);
+            }
+
+            // Satellite micro-drops trailing the sliding beads.
+            let qT = (p.y + vFlow * t * 0.85) * 34.0;
+            let kT = floor(qT);
+            for (var kt = -1; kt <= 1; kt++) {
+                let kk = kT + f32(kt);
+                let ht = hash12(vec2<f32>(kk, li * 31.0 + 5.9));
+                if (ht < 0.76) { continue; }
+                let yB = kk / 34.0 - vFlow * t * 0.85;
+                let dyc = p.y - yB;
+                if (abs(dyc) > 0.025) { continue; }
+                let xC2 = laneX + sin(yB * 4.6 + ph) * 0.030 + sin(yB * 10.3 + ph * 1.7) * 0.015;
+                let offS = (fract(ht * 19.3) - 0.5) * 0.045;
+                let rT = mix(0.008, 0.003, fract(ht * 41.7));
+                let dxs = p.x - (xC2 + offS);
+                if (abs(dxs) > 0.022) { continue; }
+                let rnT = length(vec2<f32>(dxs, dyc)) / rT;
+                if (rnT > 1.55) { continue; }
+                col_bg = bead_paint(col_bg, vec2<f32>(dxs, dyc), rnT, rT,
+                                    mix(0.2, 0.6, fract(ht * 7.9)), 1.0);
             }
         }
     }
 
-    // Fine satellite mist: tiny dark specks on a denser rigid-scroll lattice —
-    // the ref-10 micro-droplet dusting (dark core + rare cool glint), drifting
-    // straight down (positive flow => -y motion, arctic convention).
-    let gpS = p * density * 2.3 + vec2<f32>(0.0, t * 0.055 * fall_k);
+    // Fine satellite mist: micro-droplet dusting clustered in the SAME soaked patches.
+    // Gate sampled at the fine-grid CELL CENTRE (constant per cell) so a bead can
+    // never be half-clipped by pixel-varying wetness — same lesson as above.
+    let gpS = p * density * 2.6 + vec2<f32>(0.0, t * 0.012 * fall_k);
     let cellS = floor(gpS);
-    let hS = hash12(cellS * 1.93 + 61.0);
-    if (hS < 0.20) {
-        let fS = fract(gpS) - 0.5;
-        let jS = (vec2<f32>(hash12(cellS + 3.3), hash12(cellS * 1.1 + 8.8)) - 0.5) * 0.7;
-        let rrS = mix(0.09, 0.17, hS);
-        let offs = fS - jS;
-        let dS = length(offs) / rrS;
-        if (dS < 1.25) {
-            // dark refracted micro-bead with a faint bright rim on its lower edge
-            col_bg *= mix(1.0, 0.87 + 0.13 * smoothstep(0.5, 1.0, dS), 0.42);
-            if (hS > 0.62) {
-                // a fraction of specks catch the city light as a tiny cool glint
-                let gl = pow(max(1.0 - length(offs - vec2<f32>(-rrS * 0.3, rrS * 0.35))
-                                   / (rrS * 0.4), 0.0), 2.0);
-                col_bg += vec3<f32>(0.48, 0.56, 0.68) * gl * 0.16;
+    let wetMist = vnoise(((cellS + 0.5) / (density * 2.6)) * 1.35 + vec2<f32>(4.2, 1.1));
+    if (wetMist > 0.46) {
+        let hS = hash12(cellS * 1.93 + 61.0);
+        if (hS < 0.18) {
+            let fS = fract(gpS) - 0.5;
+            let jS = (vec2<f32>(hash12(cellS + 3.3), hash12(cellS * 1.1 + 8.8)) - 0.5) * 0.7;
+            let rrS = mix(0.20, 0.06, fract(hS * 33.7));
+            let offs = fS - jS;
+            let dS = length(offs) / rrS;
+            if (dS < 1.55) {
+                col_bg = bead_paint(col_bg, offs / (density * 2.6), dS, rrS / (density * 2.6),
+                                    mix(0.0, mix(0.2, 0.6, fract(hS * 71.3)), step(0.55, hS)),
+                                    smoothstep(0.42, 0.75, wetMist));
             }
         }
     }
 
-    // ================= runner drops (big drops sliding DOWN) =================
+    // ================= runner drops (big drops sliding DOWN) ===================
     for (var i = 0; i < 8; i++) {
         if (f32(i) >= runners) { break; }
         let fi = f32(i);
         let lane_x = mix(-u.aspect * 0.85, u.aspect * 0.85, hash11(fi * 13.7 + 4.2));
-        // Occasional fast sprinters (~1 in 4): most creep slowly, a few race down
-        // leaving long wakes — the "alive" motion beat of the refs.
         let fast = step(0.74, hash11(fi * 7.9 + 2.2));
         let hSpd = hash11(fi * 5.1);
         let speed = mix(mix(0.055, 0.12, hSpd), mix(0.20, 0.32, hSpd), fast) * fall_k;
         let seed = hash11(fi * 9.3);
-        // Travel for 82% of each cycle (a glide with a hold), then respawn faded.
         let cyc = fract(t * speed * 0.55 + seed);
         let travel = clamp(cyc / 0.82, 0.0, 1.0);
-        let head_y = 1.35 - 2.7 * travel;                         // top -> bottom (gravity)
-        // Spatial wobble shared by head and trail: the runner follows one fixed
-        // sinuous path so its wake lines up perfectly behind it. Fast drops wander more.
+        let head_y = 1.35 - 2.7 * travel;
         let wobAmp = mix(1.0, 1.6, fast);
         let wob = (sin(head_y * 7.0 + fi * 6.1) * 0.035
                  + sin(head_y * 17.0 + fi * 2.3) * 0.014) * wobAmp;
@@ -474,64 +587,55 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
         let r_head = mix(0.065, 0.105, hash11(fi * 3.3)) * mix(1.0, 0.85, fast);
         let head = vec2<f32>(head_x, head_y);
-        // Neck length is hard-capped at 0.55 world units below; bounding box covers it.
         let dvec = p - head;
         if (rAlpha > 0.02 && abs(dvec.x) < r_head * 2.4 && dvec.y > -r_head * 2.2 && dvec.y < 0.68) {
-            // Head: motion-stretched TEARDROP — round pendant bottom, neck merging
-            // seamlessly into the wake trail drawn above it (same path function).
             let stR = mix(1.30, 1.55, fast);
             let tlR = r_head * mix(1.8, 3.6, hash11(fi * 4.9)) * max(tailP, 0.2) * (1.0 + fast);
             let aTear = teardrop_alpha(dvec, r_head, min(tlR, 0.55), fi * 3.7 + head_y, stR);
             if (aTear > 0.004) {
-                // Gentle compressed + flipped view of what's behind; hero brightness
-                // so warm bokeh glows through the bead (ref 9 golden drop cores).
                 let hd = length(vec2<f32>(dvec.x, dvec.y / stR)) / r_head;
-                let lk = clamp(1.0 - hd * hd, 0.0, 1.0);
-                let kLens = 0.60 + 0.40 * lk;
-                let rq = head + vec2<f32>(dvec.x, -dvec.y) * kLens;
-                let refr = backdrop(rq, glow * 1.45, blurAmt, warmthP, orbSz, depth);
-                col_bg = mix(col_bg, drop_shade(refr, dvec, clamp(hd, 0.0, 1.2), r_head, 1.32, 0.85),
+                let refr = lens_sample(p, head, clamp(hd, 0.0, 1.2), glow * 1.5,
+                                       blurAmt, warmthP, orbSz, depth);
+                col_bg = mix(col_bg,
+                             drop_shade(refr, dvec, clamp(hd, 0.0, 1.2), r_head, 1.45, 1.0),
                              rAlpha * aTear);
             }
         }
 
-        // Trail ABOVE the head (it fell from there): dark wet streak that fades
-        // smoothly to nothing at its far end — no hard termination — plus sparse
-        // beaded residual droplets and one faint catch-light edge.
-        let up = p.y - head_y;                                    // >0 means above head
-        let trailL = mix(0.38, 0.85, fast);                       // sprinters leave longer wakes
-        if (up > 0.0 && up < trailL && abs(p.x - head_x) < 0.06 && rAlpha > 0.02) {
-            let fade = pow(1.0 - up / trailL, 1.5);               // smooth decay to zero at the end
-            // Trail centreline follows the same spatial wobble as the head path.
+        // Trail ABOVE the head: dark wet streak + irregular satellite droplets.
+        let up = p.y - head_y;
+        let trailL = mix(0.38, 0.85, fast);
+        if (up > 0.0 && up < trailL && abs(p.x - head_x) < 0.095 && rAlpha > 0.02) {
+            let fadeT = pow(1.0 - up / trailL, 1.5);
             let wobT = (sin(p.y * 7.0 + fi * 6.1) * 0.035 + sin(p.y * 17.0 + fi * 2.3) * 0.014) * wobAmp;
             let dxT = p.x - (lane_x + wobT);
-            // Wake narrows with distance behind the head (thin drying streak).
             let wTrail = mix(r_head * 0.55, r_head * 0.20, up / trailL);
-            let widthK = 1.0 - smoothstep(wTrail * 0.30, wTrail, abs(dxT)); // streak core profile
-            col_bg *= 1.0 - 0.40 * fade * widthK * rAlpha;        // refracted darkening of the wake
+            let widthK = 1.0 - smoothstep(wTrail * 0.30, wTrail, abs(dxT));
+            col_bg *= 1.0 - 0.40 * fadeT * widthK * rAlpha;
             let edge = smoothstep(0.010, 0.0, abs(abs(dxT) - wTrail * 0.62));
-            col_bg += vec3<f32>(0.30, 0.34, 0.42) * edge * fade * fade * 0.35 * rAlpha; // faint catch-light
-            // Beads: quantise along the trail; some slots hold mini droplets that
-            // taper (and therefore visibly dissolve) toward the wake's far end.
-            let bead_y = floor(up * 40.0);
+            col_bg += vec3<f32>(0.30, 0.34, 0.42) * edge * fadeT * fadeT * 0.35 * rAlpha;
+
+            // Satellite residue beads with irregular lateral scatter.
+            let bead_y = floor(up * 34.0);
             let bh = hash12(vec2<f32>(bead_y, fi * 17.0));
-            if (bh > 0.68 && up < trailL * fade + 0.05) {
-                let beadC = vec2<f32>(lane_x + wobT, head.y + up - (bead_y + 0.5) / 80.0);
-                let rBd = 0.016 * mix(0.4, 1.0, fade);            // beads shrink as the wake dries
-                let bd = length(p - beadC) / max(rBd, 1e-4);
-                if (bd < 1.3) {
-                    col_bg += vec3<f32>(0.55, 0.60, 0.70)
-                           * pow(max(1.0 - bd / 1.3, 0.0), 2.0) * fade * rAlpha * 0.9;
+            if (bh > 0.62) {
+                let latJ = (fract(bh * 23.9) - 0.5) * wTrail * 1.8;
+                let rBd = mix(0.017, 0.005, fract(bh * 47.1)) * mix(0.45, 1.1, fadeT);
+                let beadC = vec2<f32>(lane_x + wobT + latJ, head_y + up - (bead_y + 0.5) / 68.0);
+                let dvb = p - beadC;
+                if (abs(dvb.y) < rBd * 1.7 && abs(dvb.x) < rBd * 1.7) {
+                    let rnB2 = length(dvb) / max(rBd, 1e-4);
+                    if (rnB2 < 1.55) {
+                        col_bg = bead_paint(col_bg, dvb, rnB2, rBd,
+                                            mix(0.3, 0.8, fract(bh * 13.3)) * fadeT, fadeT * rAlpha);
+                    }
                 }
             }
         }
     }
 
     // ================= glass finish =================
-    // faint grime so clean areas aren't flat + slightly darker busy zones
     col_bg *= 0.93 + 0.07 * vnoise(p * 2.6);
-    // cool TEAL grade + vignette (elliptical in aspect-normalized space so ultrawide
-    // keeps the same framing)
     col_bg *= vec3<f32>(0.93, 1.00, 1.04);
     let va = vec2<f32>(p.x / max(u.aspect, 0.6), p.y);
     let vig = 1.0 - smoothstep(0.85, 2.35, length(va));
@@ -549,10 +653,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         super::EffectParam { name: "Warmth mix", min: 0.0, max: 1.0, def: 0.75 },
         super::EffectParam { name: "Orb size", min: 0.5, max: 2.0, def: 1.0 },
         super::EffectParam { name: "City depth", min: 0.0, max: 1.0, def: 0.8 },
-        // --- v4 additions (p2.x / p2.y; slot budget has room to spare) ---
         // p2.x: number of full-height wavy runnel channels, scaled by aspect ratio.
         super::EffectParam { name: "Streak runnels", min: 0.0, max: 6.0, def: 3.0 },
         // p2.y: global multiplier on teardrop neck/tail length for all droplets & runners.
+        // (p2.z / p2.w remain reserved — v5 introduced no new parameters.)
         super::EffectParam { name: "Tail elongation", min: 0.0, max: 1.5, def: 0.9 },
     ],
 };
