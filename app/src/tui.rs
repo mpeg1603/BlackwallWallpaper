@@ -37,7 +37,7 @@ use blackwall_core::sinks::wayland::list_outputs;
 mod layout;
 mod sources;
 use layout::{clamp_cursor, clip_rect, scroll_offset};
-use sources::{build_items, build_items_with_sort, ImageItem};
+use sources::{build_items, ImageItem};
 
 /// FPS cap choices (0 = compositor vsync only).
 const FPS_OPTS: [u32; 7] = [144, 120, 100, 60, 50, 30, 0];
@@ -1554,17 +1554,5 @@ mod tests {
         assert!(state.image_sel < state.items.len());
         assert!(state.preview.is_none()); // dropped for rebuild at new dims
         std::fs::remove_dir_all(&dir).ok();
-    }
-}
-
-fn describe_sort(mode: &str) -> &'static str {
-    match mode {
-        "name" => "alphabetical ascending",
-        "name_desc" => "alphabetical descending", 
-        "date_asc" => "oldest first",
-        "date_desc" => "newest first",
-        "size_asc" => "smallest first",
-        "size_desc" => "largest first",
-        _ => mode,
     }
 }
