@@ -101,7 +101,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let twist = ang + swirl * (3.2 / (r * 2.2 + 0.3)) + swirl * t * 0.25;
 
     // ---- tunnel-wall nebula skin (fbm stretched along depth => long smears) ----
-    let wall_uv = vec2<f32>(twist * 1.4, depth * 0.25);
+    // The angular coordinate must be sampled periodically: `ang` from atan2 jumps by
+    // -2*pi across the ray left of the vanishing point, and feeding raw twist into fbm
+    // made noise values differ on either side of that ray => a hard rectangular cutoff
+    // along the left edge. Both components now carry trig functions of twist (a closed
+    // loop in noise space, ~2*pi*1.7 units per revolution — same density as before),
+    // with depth streamed in as an offset so the walls still smear and rush outward.
+    let wall_uv = vec2<f32>(cos(twist) * 1.7 + depth * 0.21,
+                            sin(twist) * 1.7 - depth * 0.13);
     let neb = fbm(wall_uv * 1.6 + vec2<f32>(0.0, t * speed * 0.08));
     let neb2 = fbm(wall_uv * 4.0 - vec2<f32>(t * 0.05, 0.0));
 
@@ -109,10 +116,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // The lane coordinate carries a depth-proportional phase: as depth streams outward
     // the lanes rotate => every streak corkscrews along the tube wall (the wormhole cue).
     var streak = 0.0;
-    let lanes = dens * 26.0;                          // angular lane count around the tube
+    // Integer lane count so one full revolution spans exactly `lanes` cells in lane_f;
+    // together with the wrapped hash below this makes lane identity (and therefore
+    // brightness/phase) identical on both sides of the atan2 branch cut — no seam ray.
+    let lanes = max(round(dens * 26.0), 8.0);             // angular lane count around the tube
     let lane_f = (twist / 6.28318 + depth * 0.055 * swirl) * lanes;
-    let lane = floor(lane_f);
+    let lane_raw = floor(lane_f);
     let la = fract(lane_f) - 0.5;
+    // wrap the lane index into [0, lanes) so ids match across the ±pi cut (pmod for negatives)
+    let lane = lane_raw - lanes * floor(lane_raw / lanes);
     let lh = hash11(lane * 7.13 + 3.1);               // per-lane brightness/phase
 
     // streak exists on ~40% of lanes; position within depth cycles fast outward
