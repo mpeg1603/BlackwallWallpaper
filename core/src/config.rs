@@ -138,13 +138,16 @@ pub fn blackwall_dir() -> PathBuf {
     dirs_config().join("blackwall")
 }
 
+/// Config file path.
 pub fn config_path() -> PathBuf {
     blackwall_dir().join("config.toml")
 }
 
-pub fn state_path() -> PathBuf {
-    blackwall_dir().join("state.toml")
-}
+/// State file layout version. Bump this when param layouts change such that old values become invalid (e.g., complete effect rewrites). The stamp is written as a comment on save and parsed on load: files with missing or stale stamps trigger auto-migration logic to drop params from affected effects so they seed fresh defaults instead of misinterpreting slot indices.
+pub const LAYOUT_VERSION: u32 = 2; // v0.6.0 param migration batch
+
+/// Effect IDs whose parameter layouts were completely replaced in this version bump (see PARAM_MIGRATION.md). Assignments to these effects will have their saved params dropped during load if the file has an older layout stamp, forcing re-seeding with new defaults.
+pub const EFFECTS_WITH_REPLACED_PARAMS: &[&str] = &["gas_giant", "nordic_frost", "cyber_teal", "holoscan", "rose_quartz", "tokyo_indigo"];
 
 /// Unix socket the daemon listens on (CLI/TUI connect to it).
 pub fn socket_path() -> PathBuf {
@@ -152,6 +155,20 @@ pub fn socket_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     runtime.join(format!("blackwall-{}.sock", unsafe { libc::getuid() }))
+}
+
+/// Check if a state assignment needs its params dropped due to effect layout migration (v0.6+).  
+/// Returns true when: (1) it's an Effect, (2) its ID is in EFFECTS_WITH_REPLACED_PARAMS, and (3) the file lacks or has an older layout stamp than LAYOUT_VERSION.
+fn needs_param_drop(assign: &Assignment, stamped_layout: Option<u32>) -> bool {
+    match assign {
+        Assignment::Effect { id, .. } => 
+            EFFECTS_WITH_REPLACED_PARAMS.contains(&id.as_str()) && (stamped_layout.is_none() || stamped_layout.unwrap_or(0) < LAYOUT_VERSION),
+        _ => false, // Image/Folder assignments unaffected by param migration
+    }
+}
+
+pub fn state_path() -> PathBuf {
+    blackwall_dir().join("state.toml")
 }
 
 // ---------- (de)serialization helpers: tiny hand-rolled TOML subset ----------
@@ -365,10 +382,36 @@ pub fn expand_tilde(s: &str) -> PathBuf {
 }
 
 impl StateMap {
-    /// Load the persisted per-output snapshot (empty when absent/broken).
+    /// Load the persisted per-output snapshot (empty when absent/broken),
+    /// running stale-param migration — see [`StateMap::from_text`].
     pub fn load() -> Self {
+        let Ok(text) = std::fs::read_to_string(state_path()) else { return StateMap::default() };
+        StateMap::from_text(&text)
+    }
+
+    /// Parse state.toml text (pure — no I/O, so it is unit-testable).
+    ///
+    /// Stale-param migration: a file without the `# blackwall-layout=N` stamp
+    /// was written by a pre-migration binary, so its saved per-effect params
+    /// may come from old layouts. For effects in [`EFFECTS_WITH_REPLACED_PARAMS`]
+    /// whose slots were completely replaced, their params are dropped here so
+    /// the runtime seeds fresh defaults instead of misreading stale values (see
+    /// PARAM_MIGRATION.md). Effects that only gained params or changed ranges
+    /// (rainglass, mainframe, arctic_light, ...) keep theirs. [`StateMap::save`]
+    /// re-stamps every file it writes, so post-migration customizations persist.
+    pub fn from_text(text: &str) -> Self {
+        // Layout stamp lives on its own comment line; parse it before the
+        // assignment loop (the loop skips comments). Missing/unparseable or a
+        // version older than LAYOUT_VERSION ⇒ params are of unknown vintage.
+        let stamped = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .strip_prefix("# blackwall-layout=")
+            .and_then(|v| v.parse::<u32>().ok());
+
         let mut map = StateMap::default();
-        let Ok(text) = std::fs::read_to_string(state_path()) else { return map };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -376,6 +419,15 @@ impl StateMap {
             }
             if let Some((k, v)) = line.split_once('=') {
                 if let Some(a) = parse_assign(v.trim()) {
+                    // Migration check: drop params for old-stamped effects with replaced layouts.
+                    let a = if needs_param_drop(&a, stamped) {
+                        match &a {
+                            Assignment::Effect { id, .. } => Assignment::Effect { id: id.clone(), params: None },
+                            _ => unreachable!("needs_param_drop only returns true for Effect"),
+                        }
+                    } else {
+                        a
+                    };
                     map.insert(k.trim().to_string(), a);
                 }
             }
@@ -383,12 +435,16 @@ impl StateMap {
         map
     }
 
-    /// Persist the snapshot (atomic-ish: write temp + rename).
+    /// Persist the snapshot (atomic-ish: write temp + rename), stamping the
+    /// current [`LAYOUT_VERSION`] so the next load doesn't re-run migration.
     pub fn save(&self) -> std::io::Result<()> {
         let dir = blackwall_dir();
         std::fs::create_dir_all(&dir)?;
         let mut text = String::new();
+        // First line: layout stamp read by from_text on the next load. It must
+        // stay at/near the top; older readers ignore it (a comment).
         text.push_str("# blackwall state — written by the daemon; safe to edit\n");
+        text.push_str(&format!("# blackwall-layout={LAYOUT_VERSION}\n"));
         for (out, a) in self.0.iter() {
             text.push_str(&format!("{out}={}\n", assignment_to_str(a)));
         }
@@ -491,5 +547,69 @@ mod tests {
         assert_eq!(parse_string_array(r#"["a","b"]"#), Some(vec!["a".into(), "b".into()]));
         assert_eq!(parse_string_array("nope"), None);
         assert_eq!(parse_string_array("\"unclosed\""), None);
+    }
+
+    #[test]
+    fn layout_version_stamp_roundtrip() {
+        // File with old format (no stamp) + affected effect → params dropped.
+        let text = "DP-3=effect:gas_giant|0.42,1.5,-0.7,2.8\n";
+        let map = StateMap::from_text(text); // Test production logic directly
+        
+        match &map["DP-3"] {
+            Assignment::Effect { id, params } => {
+                assert_eq!(id, "gas_giant");
+                assert!(params.is_none(), "gas_giant params should be dropped when no stamp exists");
+            }
+            _ => panic!("expected Effect assignment"),
+        }
+        
+        // Same effect with layout=2 stamp → params preserved.
+        let text_stamped = format!("# blackwall-layout={}\n{}", LAYOUT_VERSION, "DP-3=effect:gas_giant|0.42,1.5,-0.7,2.8\n");
+        let map2 = StateMap::from_text(&text_stamped);
+        
+        match &map2["DP-3"] {
+            Assignment::Effect { id, params } => {
+                assert_eq!(id, "gas_giant");
+                assert_eq!(params.as_ref().unwrap(), &[0.42_f32, 1.5, -0.7, 2.8]);
+            }
+            _ => panic!("expected Effect assignment"),
+        }
+        
+        // All affected IDs loop test.
+        for &id in EFFECTS_WITH_REPLACED_PARAMS {
+            let line = format!("X-1=effect:{}|{}\n", id, "0.5");
+            
+            let m_old = StateMap::from_text(&line);
+            match &m_old["X-1"] {
+                Assignment::Effect { params, .. } => assert!(params.is_none(), "dropped under old stamp"),
+                _ => panic!("expected Effect for {id}"),
+            }
+            
+            let m_new = StateMap::from_text(&format!("# blackwall-layout={}\n{}", LAYOUT_VERSION, line));
+            match &m_new["X-1"] {
+                Assignment::Effect { params: Some(p), .. } => assert_eq!(p, &[0.5_f32]), // Preserved correctly
+                _ => panic!("params for {id} should survive new stamp"),
+            }
+        }
+        
+        // Unaffected effects keep their params under old format too.
+        let unaffected = "DP-4=effect:retrowave|1.2,-0.9\n";
+        let m_un = StateMap::from_text(unaffected);
+        match &m_un["DP-4"] {
+            Assignment::Effect { id, params } => {
+                assert_eq!(id, "retrowave");
+                assert!(params.is_some(), "unaffected effects retain their saved overrides");
+            }
+            _ => {}
+        }
+        
+        // Another unaffected (arctic_light has changed ranges but still compatible).
+        let arctic = "DP-5=effect:arctic_light|0.3,1.2,-0.5,0.9\n";
+        let m_ar = StateMap::from_text(arctic);
+        
+        match &m_ar["DP-5"] {
+            Assignment::Effect { params, .. } => assert!(params.is_some()), // arctic keeps its overrides
+            _ => {}
+        }
     }
 }
