@@ -45,13 +45,18 @@ fn fbm(q: vec2<f32>) -> f32 {
 }
 
 // Conifer silhouette height (fraction of layer height) at cell coordinate u.
-// Each cell holds one broad overlapping spruce body; rare cells grow a slim tall
-// emergent leader (the towering spires of a misty ridge). Branch serration rides
-// the flanks, scaled by det; jf is its frequency in cell units, clipped per layer
-// so notches never alias. The understorey floor uc keeps rows continuous like a
-// real tree wall — high for far rows (solid pincushion band), low for near ones
-// (so mid-height trees still stand proud of the valleys). hb raises the minimum
-// body height; hf is the even-aged-stand cluster frequency (tracks cell size).
+// Each cell grows one fir: a slim smooth leader (spire top) rising out of a
+// tiered crown whose flanks step down in whorls of boughs — shallow sawtooth
+// treads with notches between them, biting deeper toward the base than near
+// the tip — instead of one straight triangular side. Per-cell hashes vary
+// crown fullness (bushy vs sparse-spire), flank taper (plump vs slender),
+// whorl count and phase, notch depth and a slight lean, so neighbours read as
+// different trees without any new parameters. jf carries the fine needle-fuzz
+// frequency in cell units, clipped per layer so it never aliases; det scales
+// that fuzz only, keeping the tier structure at det = 0. hb raises the minimum
+// body height; uc is the understorey floor keeping rows continuous like a real
+// tree wall — high for far rows (solid pincushion band), low for near ones; hf
+// is the even-aged-stand cluster frequency (tracks cell size).
 fn spruce(u: f32, wx: f32, seedv: f32, det: f32, jf: f32,
           hb: f32, uc: f32, hf: f32) -> f32 {
     let c = floor(u);
@@ -63,17 +68,37 @@ fn spruce(u: f32, wx: f32, seedv: f32, det: f32, jf: f32,
         let r2 = hash11(cc * 39.346 + seedv + 11.17);
         let ht = (hb + (1.0 - hb) * r2) * hm;                 // height variety, clumped
         let cx = cc + 0.18 + 0.64 * r1;                       // trunk offset in cell
-        let hw = 0.45 + 0.30 * hash11(cc * 7.713 + seedv + 3.3); // broad, wall-forming bodies
-        let d = abs(u - cx);
-        var s = pow(clamp(1.0 - d / hw, 0.0, 1.0), 0.9);     // near-straight conifer flanks
-        let jag = 0.9 * sin(u * (jf * 0.53) + r1 * 61.0)     // bough whorls (branch tiers)
-                + 0.55 * sin(u * jf - r1 * 23.0);            // finer needle texture
-        s *= 1.0 + jag * 0.26 * det * (0.3 + 0.7 * s);       // notches bite into the flanks
-        var th = ht * s;
-        let re = hash11(cc * 3.71 + seedv + 29.5);           // rare emergent spire
-        if (re > 0.93) {
-            let he = hm * (0.98 + 0.26 * hash11(cc * 9.13 + seedv));
-            th = max(th, he * pow(clamp(1.0 - d / (hw * (0.40 + 0.16 * r1)), 0.0, 1.0), 0.8));
+        let full = hash11(cc * 7.713 + seedv + 3.3);          // crown fullness: slim..bushy
+        let hw = mix(0.62, 1.00, full);                       // max half-width of the crown
+        let skw = hash11(cc * 5.317 + seedv + 8.9) - 0.5;     // lean: flanks slope unevenly
+        let hwd = hw * (1.0 + select(0.20 * skw, -0.20 * skw, u >= cx));
+        let d = abs(u - cx) / hwd;                            // 0 on trunk, 1 at crown edge
+        // Smooth conifer envelope; taper runs from straight-sided to slender spire.
+        let tap = mix(1.28, 0.85, hash11(cc * 2.629 + seedv + 17.3));
+        var s = pow(clamp(1.0 - d, 0.0, 1.0), tap);
+        // Whorl tiers: bough layers stack down the trunk, so the notches ride the
+        // height coordinate (s), stepping the flank edge like overlapping branches
+        // — slower drop along a bough, sharper rise at the notch. A noise wobble
+        // bends each tread and per-whorl depth varies, so tiers never read as
+        // regular plates; the fade near the tip keeps the smooth leader.
+        let nT = floor(5.0 + 7.0 * hash11(cc * 9.97 + seedv + 21.7) + 0.5);
+        let wob = 0.38 * vnoise(vec2<f32>(s * 4.0 + r1 * 13.0, d * 2.0 + cc));
+        let f = fract(s * nT + r1 * 7.31 + wob);              // per-tree phase, bent treads
+        let k0 = floor(s * nT + r1 * 7.31 + wob);             // whorl index for depth jitter
+        let drop = smoothstep(0.0, 0.62, f) - 0.42 * smoothstep(0.62, 1.0, f);
+        let amp = mix(0.16, 0.32, hash11(cc * 4.19 + seedv + 33.1))
+                * (0.55 + 0.45 * hash11(k0 * 6.53 + cc * 1.71 + seedv))
+                * (1.0 - smoothstep(0.70, 0.95, s));          // calm leader on top
+        s *= 1.0 - amp * drop;
+        // Fine needle fuzz on the silhouette (the only det-scaled part).
+        let jag = 0.9 * sin(u * (jf * 0.53) + r1 * 61.0)
+                + 0.55 * sin(u * jf - r1 * 23.0);
+        s *= 1.0 + jag * 0.16 * det * (0.3 + 0.7 * clamp(s, 0.0, 1.0));
+        var th = ht * clamp(s, 0.0, 1.4);
+        let re = hash11(cc * 3.71 + seedv + 29.5);           // occasional emergent spire
+        if (re > 0.86) {
+            let he = hm * (0.98 + 0.30 * hash11(cc * 9.13 + seedv));
+            th = max(th, he * pow(clamp(1.0 - d / (0.42 + 0.16 * r1), 0.0, 1.0), 0.72));
         }
         h = max(h, th);
     }
