@@ -114,7 +114,7 @@ struct AppState {
     /// When the last param tweak happened; a trailing-edge debounce flushes the
     /// change to the daemon only after the user stops pressing keys.
     params_dirty_at: Option<Instant>,
-    details_row: usize, // row 0 = description, then one row per param
+    details_row: usize, // row 0 = description + system name, then one row per param
     top_effects: usize, // scroll offsets (kept so the cursor stays visible)
     top_params: usize,
 
@@ -409,7 +409,7 @@ fn cycle_output(state: &mut AppState, dir: i32) {
 }
 
 fn param_row_count(sel_effect: usize) -> usize {
-    effects::all().get(sel_effect).map(|e| e.params.len() + 1).unwrap_or(0) // +1 = description row
+    effects::all().get(sel_effect).map(|e| e.params.len() + 1).unwrap_or(0) // +1 = description/system-name row
 }
 
 // ---------------------------------------------------------------- driver -----
@@ -944,7 +944,17 @@ fn render_params_panel(f: &mut Frame, area: Rect, state: &mut AppState) {
     let mut lines = Vec::new();
     for r in state.top_params..rows {
         if r == 0 {
-            lines.push(Line::from(Span::styled(eff.description.to_string(), Style::default().italic())));
+            // Description row doubles as the system-name field: every effect's CLI
+            // id (`effect:<id>`) is shown here — render-only, so no shader file or
+            // effects registry needs touching. Gray label + cyan value matches the
+            // settings/params styling. Still exactly one logical row (row 0), so
+            // slider indexing below is unaffected.
+            lines.push(Line::from(vec![
+                Span::styled(eff.description.to_string(), Style::default().italic()),
+                Span::raw("  "),
+                Span::styled("effect:", Style::default().fg(Color::DarkGray)),
+                Span::styled(eff.id.to_string(), Style::default().fg(Color::Cyan)),
+            ]));
             continue;
         }
         let pi = r - 1;
@@ -1477,6 +1487,40 @@ mod tests {
             preview_path: None,
             preview: None,
             preview_note: None,
+        }
+    }
+
+    /// Every effect shows its system name (`effect:<id>`) exactly once in the
+    /// details pane — and nowhere else on screen. Renders via TestBackend for
+    /// every registered effect, so new effects are covered automatically.
+    #[test]
+    fn every_effect_shows_its_system_name_exactly_once() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut state = test_state();
+        state.focus = Focus::Params; // renders the Effects section incl. details pane
+        for (i, eff) in effects::all().iter().enumerate() {
+            state.sel_effect = i;
+            state.params = vec![0.0; 16]; // generous slot count for any effect's params
+            let mut term = Terminal::new(TestBackend::new(400, 30)).unwrap();
+            term.draw(|f| ui(f, &mut state)).unwrap();
+            let buf = term.backend().buffer();
+            let text: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let needle = format!("effect:{}", eff.id);
+            assert_eq!(
+                text.matches("effect:").count(),
+                1,
+                "{}: expected exactly one system name, got {}",
+                eff.name,
+                text.matches("effect:").count()
+            );
+            assert!(text.contains(&needle), "{}: details pane is missing {needle}", eff.name);
         }
     }
 
