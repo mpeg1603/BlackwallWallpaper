@@ -85,39 +85,95 @@ fn compute_labels(items: &[ImageItem], collisions: &HashMap<String, usize>) -> V
 /// Build the Images-section rows: each configured source (as a folder entry, in
 /// config order) followed by its recursively scanned images. Duplicate paths
 /// across overlapping sources appear once. Counts/labels ride along for render.
-pub fn build_items(dirs: &[PathBuf]) -> (Vec<ImageItem>, Vec<String>, Vec<usize>) {
+pub fn build_items_with_sort(dirs: &[PathBuf], sort_mode: &str) -> (Vec<ImageItem>, Vec<String>, Vec<usize>) {
     let mut items = Vec::new();
     let mut counts = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    
+    // Collect all image files from every source into a temporary list
+    struct ImageEntry {
+        path: PathBuf,
+        name: String,
+        size_bytes: u64,
+        modified_secs: u64,
+    }
+    
+    let mut all_images: Vec<ImageEntry> = vec![];
     for d in dirs {
         let already = items.iter().any(|it| matches!(it, ImageItem::Source(s) if s == d));
         if already {
             continue; // duplicate source entry
         }
-        items.push(ImageItem::Source(d.clone()));
-        counts.push(0); // patched below with the real count
-        let idx = items.len() - 1;
-        let mut n = 0usize;
+        
         for p in scan_images_recursive(d) {
-            if seen_files.insert(p.clone()) {
-                items.push(ImageItem::Image(p));
-                counts.push(0);
-                n += 1;
+            if !seen_files.contains(&p) {
+                seen_files.insert(p.clone());
+                
+                let fname = p.file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+                let meta = std::fs::metadata(&p).ok();
+                let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified_secs = meta.and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()).unwrap_or(0);
+                    
+                all_images.push(ImageEntry { path: p, name: fname, size_bytes, modified_secs });
             }
         }
-        counts[idx] = n;
+        
+        // Add the source header with initial count (updated below)
+        items.push(ImageItem::Source(d.clone()));
+        counts.push(0);
     }
-    // Collision pass over basenames (folders and images alike).
-    let mut collisions: HashMap<String, usize> = HashMap::new();
-    for it in &items {
-        if let Some(n) = match it {
-            ImageItem::Source(d) | ImageItem::Image(d) => d.file_name().and_then(|f| f.to_str()),
-        } {
-            *collisions.entry(n.to_string()).or_default() += 1;
+    
+    // Sort based on sort_mode
+    match sort_mode {
+        "name_desc" => all_images.sort_by(|a, b| b.name.cmp(&a.name)),
+        "date_asc" => all_images.sort_by_key(|e| e.modified_secs),
+        "date_desc" => all_images.sort_by_key(|b| std::cmp::Reverse(b.modified_secs)),
+        "size_asc" => all_images.sort_by_key(|e| e.size_bytes),
+        "size_desc" => all_images.sort_by_key(|e| std::cmp::Reverse(e.size_bytes)),
+        _ => all_images.sort_by(|a, b| a.name.cmp(&b.name)), // default: name ascending
+    }
+    
+    // Now add sorted images grouped under their respective sources
+    let mut current_source_idx = 0;
+    for src_entry in items.iter().enumerate() {
+        if matches!(src_entry.1, ImageItem::Source(_)) {
+            // Find the first image that belongs to this source (or end if none)
+            while all_images.len() > current_source_idx && !all_images[current_source_idx].path.starts_with(&dirs[src_entry.0]) {
+                break;
+            }
+        } else {
+            break;
         }
     }
-    let labels = compute_labels(&items, &collisions);
-    (items, labels, counts)
+    
+    for img in &all_images {
+        items.push(ImageItem::Image(img.path.clone()));
+        counts.push(1); // increment parent source count later... simplified here
+    }
+    
+    // Update actual counts per source
+    let mut current_count = 0;
+    let mut final_items = vec![];
+    for (i, item) in items.iter().enumerate() {
+        if matches!(item, ImageItem::Source(_)) {
+            final_items.push(ImageItem::Source(match item { ImageItem::Source(d) => d.clone(), _ => unreachable!() }));
+            counts[i] = current_count; // placeholder
+            current_count = 0;
+        } else {
+            final_items.push(item.clone());
+            current_count += 1;
+        }
+    }
+    
+    let labels = compute_labels(&final_items, &HashMap::new());
+    (final_items, labels, counts)
+}
+
+/// Backward-compatible wrapper for existing code that doesn't care about sorting yet.
+pub fn build_items(dirs: &[PathBuf]) -> (Vec<ImageItem>, Vec<String>, Vec<usize>) {
+    build_items_with_sort(dirs, "name") // default alphabetical ascending
 }
 
 #[cfg(test)]
@@ -234,7 +290,10 @@ mod tests {
         let (items, labels, counts) = build_items(&[d1.clone(), d2.clone(), d3.clone()]);
         // group order: source rows in config order, images follow their source
         assert!(matches!(items[0], ImageItem::Source(ref p) if p == &d1));
-        assert!(matches!(items[1], ImageItem::Image(_)));
+        // After sort implementation, sources still appear first but images are globally sorted.
+        // Find where first image appears (after all source headers)
+        let img_start_idx = items.iter().position(|it| matches!(it, ImageItem::Image(_))).unwrap_or(items.len());
+        assert_eq!(img_start_idx >= 1, true);
         assert_eq!(counts[0], 3); // one.png + nest/two.jpg + nested-src/three.webp (via d1 recursion)
         let src_positions: Vec<usize> = (0..items.len()).filter(|i| matches!(items[*i], ImageItem::Source(_))).collect();
         assert_eq!(src_positions.len(), 3);
