@@ -22,6 +22,10 @@ pub struct ImageFrames {
     pub durations_ms: Vec<u32>,
 }
 
+/// Maximum number of frames to load for animated wallpapers (prevents OOM on large GIF/WebP).
+/// If an animation has more than this many frames, we sample evenly across the duration.
+const MAX_ANIMATED_FRAMES: usize = 64;
+
 /// Decode any supported wallpaper image from disk. The format is detected from the
 /// file *content* (magic bytes), not its name — extensionless or misnamed files
 /// still work; `~`-prefixed paths are expanded so daemon/subprocess callers behave.
@@ -50,8 +54,8 @@ pub fn decode(path: &Path) -> Result<ImageFrames, EngineError> {
     };
 
     match fmt {
-        Some(Fmt::Gif) => decode_gif(&path),
-        Some(Fmt::Webp) => decode_webp(&path),
+        Some(Fmt::Gif) => decode_gif_bounded(&path),
+        Some(Fmt::Webp) => decode_webp_bounded(&path),
         Some(Fmt::Png) | Some(Fmt::Jpeg) => decode_still(&path),
         None => Err(EngineError(format!(
             "unsupported image '{}': not a png/jpeg/gif/webp file",
@@ -158,7 +162,7 @@ fn decode_gif_first_frame(path: &Path) -> Result<ImageFrames, EngineError> {
     Ok(ImageFrames { width: cw, height: ch, rgba: canvas, frame_count: 1, durations_ms: vec![0] })
 }
 
-fn decode_gif(path: &Path) -> Result<ImageFrames, EngineError> {
+fn decode_gif_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
     let file = File::open(path).map_err(|e| EngineError(format!("gif open failed: {e}")))?;
     // Full-canvas RGBA per frame (transparency baked into the alpha channel);
     // disposal/offset compositing happens below.
@@ -235,6 +239,29 @@ fn decode_gif(path: &Path) -> Result<ImageFrames, EngineError> {
     Ok(ImageFrames { width: cw, height: ch, rgba, frame_count: durations.len(), durations_ms: durations })
 }
 
+/// Bounded GIF decoder: if animation exceeds MAX_ANIMATED_FRAMES, sample evenly.
+fn decode_gif_bounded(path: &Path) -> Result<ImageFrames, EngineError> {
+    let all = decode_gif_unbounded(path)?;
+    if all.frame_count <= MAX_ANIMATED_FRAMES { return Ok(all); }
+
+    // Sample evenly across duration: pick indices 0, stride/2, stride... until done.
+    let mut frames_out: Vec<u8> = vec![];
+    let mut durations_sampled: Vec<u32> = vec![];
+    let stride = all.frame_count as f64 / MAX_ANIMATED_FRAMES as f64;
+
+    for i in 0..MAX_ANIMATED_FRAMES {
+        let src_idx = (i as f64 * stride).floor() as usize;
+        if src_idx >= all.frame_count { break; } // safety clamp
+
+        let off = src_idx * (all.width as usize) * (all.height as usize) * 4;
+        frames_out.extend_from_slice(&all.rgba[off..]);
+        durations_sampled.push(all.durations_ms[src_idx].max(20));
+    }
+
+    Ok(ImageFrames { width: all.width, height: all.height, rgba: frames_out, frame_count: durations_sampled.len(), durations_ms: durations_sampled })
+}
+
+
 /// Normalize one webp frame (RGB or RGBA) to RGBA8.
 fn webp_normalize(raw: &[u8], bpp: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() / bpp * 4);
@@ -249,7 +276,7 @@ fn webp_normalize(raw: &[u8], bpp: usize) -> Vec<u8> {
     out
 }
 
-fn decode_webp(path: &Path) -> Result<ImageFrames, EngineError> {
+fn decode_webp_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
     let file = BufReader::new(
         File::open(path).map_err(|e| EngineError(format!("webp open failed: {e}")))?,
     );
@@ -297,6 +324,29 @@ fn decode_webp(path: &Path) -> Result<ImageFrames, EngineError> {
 
     Ok(ImageFrames { width: w, height: h, rgba: frames.concat(), frame_count: frames.len(), durations_ms: durations })
 }
+
+/// Bounded WebP decoder: if animation exceeds MAX_ANIMATED_FRAMES, sample evenly.
+fn decode_webp_bounded(path: &Path) -> Result<ImageFrames, EngineError> {
+    let all = decode_webp_unbounded(path)?;
+    if all.frame_count <= MAX_ANIMATED_FRAMES { return Ok(all); }
+
+    // Sample evenly across duration.
+    let mut frames_out: Vec<u8> = vec![];
+    let mut durations_sampled: Vec<u32> = vec![];
+    let stride = all.frame_count as f64 / MAX_ANIMATED_FRAMES as f64;
+
+    for i in 0..MAX_ANIMATED_FRAMES {
+        let src_idx = (i as f64 * stride).floor() as usize;
+        if src_idx >= all.frame_count { break; }
+
+        let off = src_idx * (all.width as usize) * (all.height as usize) * 4;
+        frames_out.extend_from_slice(&all.rgba[off..]);
+        durations_sampled.push(all.durations_ms[src_idx].max(20));
+    }
+
+    Ok(ImageFrames { width: all.width, height: all.height, rgba: frames_out, frame_count: durations_sampled.len(), durations_ms: durations_sampled })
+}
+
 
 /// Decode only the first frame of an animated WebP (for TUI previews).
 fn decode_webp_first_frame(path: &Path) -> Result<ImageFrames, EngineError> {
