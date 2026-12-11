@@ -49,6 +49,8 @@ pub struct Config {
     pub image_scaling: String,
     /// Anchor for cover crops / fit letterboxing: middle | top | bottom | left | right.
     pub image_anchor: String,
+    /// Sort mode for Images section browsing (default alphabetical): name|name_desc|date_asc|date_desc|size_asc|size_desc
+    pub image_sort_mode: String,
     /// Load-time bookkeeping, never a config key: true when this load seeded
     /// `image_dirs` from a legacy `wallpapers_dir` line because the file had
     /// no `image_dirs` key. Callers (the TUI) may [`Config::save`] once so the
@@ -67,6 +69,7 @@ impl Default for Config {
             default_effect: "aurora".into(),
             image_scaling: "cover".into(),
             image_anchor: "middle".into(),
+            image_sort_mode: "name".to_string(), // alphabetical ascending default
             migrated_from_legacy: false,
         }
     }
