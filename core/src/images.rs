@@ -792,7 +792,7 @@ impl GpuImage {
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 }, // Propagate loop index to array layer coordinate (fix black frames at t>0)
                     aspect: wgpu::TextureAspect::All,
                 },
                 &frames.rgba[start..start + layer_bytes],
