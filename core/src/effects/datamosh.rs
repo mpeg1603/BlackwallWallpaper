@@ -1,6 +1,33 @@
-//! DATA MOSH — retro synthwave "wireframe data landscape", v3: mountains completely remade as true-3D low-poly wireframe (ref 6.png). One continuous triangulated heightfield marched through the SAME virtual camera as the grid floor, with mesh edges drawn from PROJECTED triangle vertices using point-to-segment distance => coherent watertight geometry, correct occlusion between ranges, no floating-blob artifacts. Peaks are linear cones art-directed at their own depths; lattice cell lookup is exact O(1) (no ray-space staircase/wobble hacks). Magenta/cyan wire palette matching ref aesthetic. Sun stays banded against sky; floor grid + stars unchanged; all 8 params preserved ("Ridge height" scales peak amplitude).
-//! v3.1 refinements after pixel-measured comparison with ref 6.png: peaks LOWERED + footprints WIDENED (gentle rolling chains, w/h ~0.9, tallest summit ~24% of frame above horizon); a broad back dome + saddle filler guarantee ZERO interior sky gaps to the horizon (worst interior column stays ~10% above it); cyan reduced to whisper-subtle checkerboard-spaced face casts (no saturated panels).
-//! v3.2 (user-feedback refinement pass, mirrors retrowave d5c11a7): pointy summits — height noise REMOVED (it domed the apexes), every peak apex snapped onto a wireframe-lattice vertex so wires converge INTO each tip; full-coverage uniform-weight wireframe — area/LOD/distance dropouts deleted, lattice coarsened out of the sub-pixel crushing regime, thicker AA'd core with clamped saturation; silhouette rim retightened (wide halo made tips read rounded). Rolling-chain profile + magenta/cyan identity preserved.
+//! DATA MOSH — retro synthwave "wireframe data landscape", v8: mountains remade as a true regular
+//! QUAD LATTICE draped over a Perlin-noise heightfield, ported from the approved retrowave
+//! implementation (same pipeline, datamosh identity preserved):
+//!   * mountains = SMOOTH UNFOLDED long-wavelength Perlin hills (crest tops span many vertices —
+//!     never a lone single-vertex spire) plus TWO low-weight folded ridge layers for subtle
+//!     undulation, under a multiplicative composition GAIN envelope — NO cone tables. Anchors
+//!     adapted to this scene: its sun sits left-of-center, so the tall anchor mass is center-RIGHT
+//!     with tall flanking chains either side plus a far blocking wall (analogous to retrowave's),
+//!     and a multiplicative gaussian SUN VALLEY carved under the disc's screen column (evaluated
+//!     on the projected u = x/z, since datamosh's off-center sun has no fixed world-line corridor)
+//!     so the mountains never hide the sun — natural rolling pass between two ranges.
+//!     Stretched near-edge taper + gentler longer-Z pedestal + rebalanced row spacing give
+//!     SQUARE-ish near-field quads while mid/far drape keeps its perspective compression.
+//!   * ONLY quad-cell borders are drawn (row lines at constant depth + column lines at constant
+//!     world-X — the shared edges of every cell). Each conceptual cell is two triangles merged
+//!     on their longer side, so NO diagonals and no individual triangle shapes are ever drawn;
+//!     straight 3D segments projected through this scene's own pinhole camera (the one its floor
+//!     grid implies) with finite-segment t∈[0,1] rasterization and a WHOLE-edge occlusion probe —
+//!     dangling stubs are structurally impossible. Perspective shrinkage matches the floor grid's
+//!     vanishing point by construction; quad tops project smaller than their lower edges.
+//!   * crest-capture vertex sampling (own sample + four half-cell neighbours, max taken) keeps
+//!     folded chords from sagging below sharp silhouettes; undisplaced quads keep parallel
+//!     top/bottom edges — a regular projected lattice in flat areas. NO row-convergence LOD fade:
+//!     it caused seam/bare-cap artifacts in rejected iterations and is not needed with fixed-width
+//!     AA + occlusion probes. Wires reach EVERY silhouette against sky/sun (zero bare caps).
+//! Identity preserved from efa2f7f-era datamosh: magenta wires that clamp to pure magenta on
+//! overlap (never white; whisper-cyan checkerboard-parity accents live in the dark violet FACE
+//! FILLS only), and traveling data pulses — brightness packets running along each edge's
+//! parametric t with per-edge phase hashed from its lattice id, static at flow=0. Banded sun,
+//! floor grid + pulses, sky/stars, grain/vignette and all params/metadata are untouched.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "datamosh",
@@ -45,116 +72,171 @@ fn grid_line(v: f32, w_px: f32) -> f32 {
     return clamp(1.0 - dd / (fwidth(v) * w_px + 1e-4), 0.0, 1.0);
 }
 
-// ---------- LOW-POLY WIREFRAME MOUNTAINS — true-3D pipeline (ref 6.png remake) ----------
-// The floor grid implies a pinhole camera: eye CAM_H above ground looking along +Z with unit focal length.
-// A world point P projects to    q(P) = ( P.x/P.z , hy + (P.y - CAM_H)/P.z ), the exact inverse of the grid's depth mapping z = CAM_H/(hy - q.y): mountain wireframe converges on SAME vanishing point as pink floor by construction.
-// Geometry: coarse heightfield H(X,Z) = max over stretched LINEAR cones — linear falloff makes ridges STRAIGHT (pyramid peaks with true pointy summits where flanks meet; NO noise modulation, which used to dome the tops into rounded humps). Peaks art-directed at screen-space apparent heights A above horizon; apex world h = CAM_H + A*mk*cz puts tip at hy+A on screen. Range stands on ground between Z~16 and Z~58, base meets grid at distance where it fades into haze.
-// Wireframe: surface overlaid with regular XZ lattice (cell MTN_S × MTN_SZ) split by hashed diagonals — watertight, crack-free, every wire segment IS an edge of containing triangle. Per pixel: march camera ray for first hit, resolve cell analytically from hit (X,Z), measure distance to three PROJECTED edges in screen space => constant-width AA lines with real perspective convergence.
+// ---------- WIREFRAME QUAD-LATTICE MOUNTAINS — Perlin heightfield + true 3D edges ----------
+// The grid branch implies a pinhole camera: eye CAM_H above the ground plane looking down +Z
+// with focal length 1 in normalized units. A world point P projects to
+//     q(P) = ( P.x/P.z , hy + (P.y - CAM_H)/P.z ),
+// the exact inverse of the floor grid's depth mapping — mountain quads therefore converge on
+// the SAME vanishing point as the pink grid by construction, and quad top edges project smaller
+// than lower edges (cells shrink toward the horizon exactly like the floor's cells do).
 
-const MTN_ZNEAR: f32 = 16.0; // nearest marched depth
+const MTN_ZNEAR: f32 = 16.0; // nearest mountain depth (march start; terrain tapers in from here)
 const MTN_ZFAR: f32 = 58.0;  // furthest marched depth
+
+// ---- Perlin noise (classic 2D gradient noise: hashed unit-ish gradients, quintic fade) ----
+
+fn pgrad(h: vec2<f32>) -> vec2<f32> {
+    let a = hash12(h + vec2<f32>(17.17, 3.71)) * 6.28318530718;
+    return vec2<f32>(cos(a), sin(a));
+}
+
+fn pnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);   // quintic fade => C2, no cell creases
+    let n00 = dot(pgrad(i),                 f);
+    let n10 = dot(pgrad(i + vec2<f32>(1.0, 0.0)), f - vec2<f32>(1.0, 0.0));
+    let n01 = dot(pgrad(i + vec2<f32>(0.0, 1.0)), f - vec2<f32>(0.0, 1.0));
+    let n11 = dot(pgrad(i + vec2<f32>(1.0, 1.0)), f - vec2<f32>(1.0, 1.0));
+    return 1.42 * mix(mix(n00, n10, w.x), mix(n01, n11, w.x), w.y);   // ~[-1,1]
+}
+
+// ---- Heightfield: smooth hills + low-weight folded undulation under a composition GAIN envelope ----
+// TOP LEVEL is SMOOTH UNFOLDED long-wavelength Perlin (0.5+0.5*n, no tent-fold): the main hills
+// and valleys are broad rounded rises whose tops span MANY lattice vertices — crest tops are never
+// a lone protruding vertex / single-point spire along the skyline (v7's fully-folded family could
+// cusp into exactly those; rejected in review, mirrors retrowave v15). TWO shorter-wavelength
+// TENT-FOLDED layers ride on top at LOW weight (0.26 / 0.13 vs hill weight 1.0) for subtle ridge
+// undulation — "less artificial" character without independent spires; every period stays >= ~4 x
+// ~4 lattice cells so no terrain feature is ever smaller than a readable few quads (no sub-cell
+// slivers).
+// The envelope is a pure multiplicative GAIN (never additive shape): base plateau + three
+// gaussian ANCHOR CHAINS — a tall center-right mass, a tall left chain framing the sun's west
+// side and a tall right chain — on top of a far-depth wall that raises back rows into a spiky
+// blocking range, so sight lines never thread open "streets" to the horizon. Apparent crest
+// height is depth-invariant by construction (h proportional to z), so receding chains stack;
+// a small perspective PEDESTAL tilted into the near skirt so the mesh drapes continuously into
+// the horizon glow line instead of ending in an unlit gap; the pedestal spread and near-edge taper
+// are both stretched over longer Z (retrowave v15) so the first visible rows climb gradually —
+// near-field quads read SQUARE-ish instead of tall vertical rectangles.
+
+const HCAP: f32 = 0.50;   // world height per unit depth at gain 1 => apparent crest ~ hy + 0.5*gain*h
+const PEDW: f32 = 0.13;   // perspective pedestal (apparent): solid skirt fanning down to the glow line
+
+// ---- SUN VALLEY ---- The disc is drawn centered on screen column q.x = sun_x (= u.p0.w, default
+// -1 — LEFT of center). proj() maps a world point to q.x = P.x/P.z, so unlike retrowave (whose
+// sun sits at q.x=0 and back-projects onto the FIXED world line X=0 at every depth) datamosh's
+// screen column fans out with depth: the corridor under the disc is X = q.x * z. The gaussian DIP
+// is therefore evaluated against the PROJECTED COLUMN u = x/z instead of raw world-X — it opens a
+// valley in exactly the screen space beneath the disc at ALL depths (including the grazing rays
+// that would otherwise pierce far-wall crests), follows the sun-offset param, and stays smooth in
+// world space: the whole gain envelope (chains + base plateau + far wall) AND the perspective
+// pedestal skirt are scaled by it — the skirt matters because even at zero gain it alone draws a
+// low ridge across the disc's bottom limb. The noise heightfield keeps rolling inside the
+// corridor and the gaussian flanks rise over full-height chains on both sides — a natural pass
+// between two ranges, never a notch or crater. SOFT tuning (retrowave t16 approved character):
+// floor gain ~34% of full so the Perlin relief keeps ROLLING through the pass with visible quad
+// undulation (never a smooth bowl / flattened floor), and the angular width 1.05 ~= 2.5x disc
+// radius suppresses a zone comfortably WIDER than the sun — gentle slopes may overlap only the
+// disc's lower-edge corners, every band stays readable ("make the sun visible without carving a
+// hole"). The pedestal keeps a small floor inside the dip so the near-field drape into the
+// horizon glow stays continuous instead of collapsing to dead-flat.
+const VALLEY_A: f32 = 0.66;    // dip depth: fraction of total gain removed at the disc's column (soft — floor keeps ~34%)
+const VALLEY_WN: f32 = 1.05;   // gaussian width in PROJECTED columns (u = x/z): wider than the sun (~2.5x its radius)
+const PED_FLOOR: f32 = 0.25;   // pedestal retained inside the dip core (drape continuity)
+
+fn sun_valley(xz: vec2<f32>) -> f32 {
+    let col = xz.x / max(xz.y, 1.0);   // screen column of this world point (same projection as pixels)
+    return 1.0 - VALLEY_A * exp(-pow((col - u.p0.w) / VALLEY_WN, 2.0));
+}
+
+fn mtn_gain(xz: vec2<f32>) -> f32 {
+    var g = 0.56
+          + 1.12 * exp(-pow((xz.x - 15.0) / 15.0, 2.0) - pow((xz.y - 27.0) / 13.5, 2.0))       // tall center-right mass (sun sits left-of-center here)
+          + 0.95 * exp(-pow((xz.x + 29.0) / 12.5, 2.0) - pow((xz.y - 25.5) / 12.0, 2.0))       // tall left chain (mostly carved by the sun valley — frames its west rim)
+          + 0.88 * exp(-pow((xz.x - 36.0) / 13.0, 2.0) - pow((xz.y - 27.5) / 12.5, 2.0));      // tall right chain
+    g += 0.60 * smoothstep(26.0, 58.0, xz.y);   // far wall: back rows tower into a blocking range ...
+    return g * sun_valley(xz);                  // ... then the whole envelope gets the sun-valley dip (multiplicative — stays pure gain)
+}
+
+fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
+    // TOP LEVEL — smooth, UNFOLDED long-wavelength Perlin: the main hills and valleys. C2
+    // quintic noise has no creases at all, so hilltops are broad rounded-elegant rises whose
+    // tops span many lattice vertices — a tent-fold here could cusp into isolated single-vertex
+    // spires, which is exactly what this layer must never produce (wavelengths match the
+    // retrowave v15 template; datamosh's anchors live at comparable world scales).
+    let hills = 0.5 + 0.5 * pnoise(xz * vec2<f32>(1.0 / 27.0, 1.0 / 13.0) + vec2<f32>(6.1, -2.7));   // [0,1]
+    // LOWER LEVELS — shorter-wavelength folded ridges at LOW weight: subtle undulation ON TOP
+    // of the hills ("less artificial"), never enough to form independent spires (weights 0.26 /
+    // 0.13 vs hill weight 1.0; finest period still >= ~4 x ~4 cells).
+    var h = hills
+          + 0.26 * (1.0 - abs(pnoise(xz * vec2<f32>(1.0 / 8.5, 1.0 / 5.5) + vec2<f32>(-8.3,  2.9))))
+          + 0.13 * (1.0 - abs(pnoise(xz * vec2<f32>(1.0 / 5.6, 1.0 / 5.2) + vec2<f32>(15.9, -6.3))));
+    h = h / 1.39;                                        // weighted sum ~[0,1]
+    // Pedestal spread over a longer Z (gentler skirt gradient => squarer near-field quads) ...
+    // ... and scaled down inside the sun valley (with a small floor) so the skirt cannot draw
+    // a low ridge across the disc's bottom limb while the drape into the glow stays continuous.
+    let ped = PEDW * (34.0 / (xz.y + 18.0)) * (PED_FLOOR + (1.0 - PED_FLOOR) * sun_valley(xz));
+    // ... and the near-edge taper stretched across ~2x more world-Z before height kicks in, so
+    // the first visible rows climb gradually instead of rearing up as tall vertical rectangles.
+    let nz = smoothstep(MTN_ZNEAR + 0.5, MTN_ZNEAR + 17.0, xz.y);
+    return nz * mk * xz.y * (HCAP * mtn_gain(xz) * h + ped);
+}
+
+// Lattice spacing: slightly denser than the retrowave template per MountainReferences
+// msg-21121-img-3's finer web, but rows stay well above the projected-wire readability floor —
+// cells NEVER become sub-cell slivers. MTN_SZ rebalanced upward (v7 0.80) exactly as retrowave
+// v15 did (0.85 -> 1.30 at columns 0.95): with the smoothed pedestal/taper ramp removing apparent
+// rise-per-depth, wider row spacing opens near-field screen cells back toward SQUARE aspect while
+// mid/far drape keeps its compression.
+const MTN_S: f32 = 0.90;   // vertex column spacing (world X)
+const MTN_SZ: f32 = 1.25;  // vertex row spacing (depth Z) — near-field quads ~1:1 width:height
 
 fn proj(P: vec3<f32>, hor: f32) -> vec2<f32> {
     return vec2<f32>(P.x / P.z, hor + (P.y - CAM_H) / P.z);
 }
 
-// Peak table: xy = footprint center (X,Z), zw = radii (SX,SZ). NP=20 distinct peaks. Footprints are BROAD (ref massifs read width >= height: gentle triangular profiles, never steep needles) and overlapping so the skyline is one continuous rolling chain edge-to-edge.
-// HARD RULES (user-feedback pass): every apex center sits EXACTLY on a wireframe-lattice
-// vertex (X = multiple of MTN_S, Z = multiple of MTN_SZ) so projected wires converge INTO
-// the peak tip instead of stopping below it and leaving a bare rounded cap; peaks sharing
-// a depth row stay many cells apart in X so no cone merely pokes an "ear" out of its
-// neighbour's flank near the summit. Centers were snapped by <=1-2 world units from the
-// v3.1 art direction, preserving the rolling-chain silhouette exactly as approved.
-const NP: u32 = 20u;
-const PKF: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
-    vec4<f32>(-78.0, 51.0, 46.0, 14.0),  // far-left mega skirt (edge coverage)
-    vec4<f32>(-52.0, 33.0, 14.0, 10.0),  // low left filler near edge margin
-    vec4<f32>(-36.0, 27.0, 12.5,  9.5),
-    vec4<f32>(-26.0, 24.0, 11.0,  9.0),  // tall left massif (occludes sun like ref; broad shoulders)
-    vec4<f32>(-16.0, 33.0, 12.5, 10.0),
-    vec4<f32>( -8.0, 27.0, 11.5,  9.5),  // mid-left massif (overlaps sun)
-    vec4<f32>(  2.0, 30.0, 12.0, 10.0),
-    vec4<f32>( 10.0, 27.0, 10.5,  9.0),  // center-right cluster (broad triangles)
-    vec4<f32>( 20.0, 24.0,  9.5,  8.5),
-    vec4<f32>( 30.0, 30.0, 11.5,  9.5),  // right cluster start
-    vec4<f32>( 40.0, 27.0, 11.0,  9.0),  // tall right massif (prominent but gentle)
-    vec4<f32>( 50.0, 33.0, 12.5, 10.0),
-    vec4<f32>( 64.0, 30.0, 13.0, 10.0),  // far-right filler before skirt
-    vec4<f32>( 80.0, 51.0, 44.0, 14.0),  // far-right mega skirt (edge coverage)
-    vec4<f32>(-34.0, 39.0, 12.0, 10.0),  // back-row fillers (depth layering => crossing ridges)
-    vec4<f32>( -4.0, 42.0, 12.5, 10.5),
-    vec4<f32>( 16.0, 42.0, 12.0, 10.0),
-    vec4<f32>( 36.0, 42.0, 12.5, 10.5),
-    vec4<f32>(-20.0, 36.0, 10.0,  9.0),  // saddle filler: lifts the low stretch in front of the sun's lower limb (ref shows mountains crossing there) — kills the interior V-notch
-    vec4<f32>(  0.0, 54.0, 135.0, 18.0)  // wide back dome: very broad, low continuous ridge behind EVERY gap; with SZ=18 its front rim stays clear of the march start and its flat top keeps interior valleys ~7-12% above horizon
-);
-
-// Per-peak apparent apex height A above horizon (screen-space art direction). Measured against ref 6.png:
-// tallest summit ~0.48 puts tips at ~24% of frame height above horizon — in the ref's low rolling
-// band (~35% max there, but its horizon sits much lower on screen); heights are spread across many
-// mid-tier ridges instead of a few dramatic spires, like the ref's chains.
-const PKA: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
-    vec4<f32>(0.15, 0.0, 0.0, 0.0), // skirt L low edge fade
-    vec4<f32>(0.20, 0.0, 0.0, 0.0), // near-edge filler left
-    vec4<f32>(0.30, 0.0, 0.0, 0.0),
-    vec4<f32>(0.46, 0.0, 0.0, 0.0), // tall left massif (sun occlusion)
-    vec4<f32>(0.32, 0.0, 0.0, 0.0),
-    vec4<f32>(0.42, 0.0, 0.0, 0.0), // mid-left massif (behind sun)
-    vec4<f32>(0.48, 0.0, 0.0, 0.0), // center giant — tallest summit (~24% of frame above horizon)
-    vec4<f32>(0.40, 0.0, 0.0, 0.0),
-    vec4<f32>(0.34, 0.0, 0.0, 0.0),
-    vec4<f32>(0.36, 0.0, 0.0, 0.0), // right cluster variety heights
-    vec4<f32>(0.44, 0.0, 0.0, 0.0), // tall right massif (prominent)
-    vec4<f32>(0.33, 0.0, 0.0, 0.0),
-    vec4<f32>(0.28, 0.0, 0.0, 0.0), // far-right filler tapering to edge
-    vec4<f32>(0.14, 0.0, 0.0, 0.0), // skirt R low edge fade
-    vec4<f32>(0.26, 0.0, 0.0, 0.0), // back-row mid-height (crossing ridges)
-    vec4<f32>(0.28, 0.0, 0.0, 0.0),
-    vec4<f32>(0.25, 0.0, 0.0, 0.0),
-    vec4<f32>(0.29, 0.0, 0.0, 0.0),
-    vec4<f32>(0.26, 0.0, 0.0, 0.0), // saddle filler behind the sun-side low stretch
-    vec4<f32>(0.30, 0.0, 0.0, 0.0)  // back dome: unbroken low ridge line; every interior x keeps >=~7% of frame above horizon
-);
-
-// Terrain height at world (X,Z): max of stretched LINEAR cones.
-fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
-    var h = 0.0;
-    for (var k = 0u; k < NP; k = k + 1u) {
-        let f = PKF[k];
-        let dx = (xz.x - f.x) / f.z;
-        let dz = (xz.y - f.y) / f.w;
-        let r = sqrt(dx * dx + dz * dz);
-        let apex = CAM_H + PKA[k].x * mk * f.y;   // world height of this peak's tip
-        h = max(h, apex * max(0.0, 1.0 - r));     // LINEAR falloff => straight ridge rays
+// Occlusion probe for a candidate edge point W: hidden iff terrain blocks the eye->W sight
+// line. Five interior samples tested against the exact heightfield (early-out on first
+// blocker). Called ONCE PER EDGE at its midpoint by seg_wire — whole-edge coherence, so a
+// wire either draws fully vertex-to-vertex or not at all: mid-air stubs are structurally
+// impossible.
+fn seg_hidden(W: vec3<f32>, mk: f32) -> bool {
+    let s = (W.y - CAM_H) / W.z;                 // sight-line slope in scene space
+    for (var k = 0; k < 5; k++) {
+        let uu = W.z * (f32(k) + 0.9) / 6.4;     // interior depths, skipping eye and endpoint
+        if (uu <= MTN_ZNEAR) { continue; }
+        if (terrain_h(vec2<f32>(uu * W.x / W.z, uu), mk) > CAM_H + uu * s + 0.015) { return true; }
     }
-    // NO height noise here (removed after user review): any additive/multiplicative bump
-    // near an apex domes the summit and curves ridge rays into rounded humps — that was
-    // exactly the "rounded tops with no wireframe outline" defect. Pure linear cones give
-    // pointed summits where cone flanks meet and dead-straight silhouette segments; facet
-    // variety comes from the wireframe lattice + per-face fill hashes instead, and the
-    // rolling-chain character lives in the peak TABLE (broad overlapping footprints),
-    // not in noise.
-    return max(h, 0.0);
+    return false;
 }
 
-// Wireframe lattice: regular XZ grid; MTN_SZ > MTN_S gives refs' horizontally-elongated
-// triangles. Cells are LARGE-ish but not coarse (refs show a dense web of mid-size facets
-// on every face): the old 1.45x2.35 lattice projected faces only a few px across whose
-// wires degraded into disconnected dashes — the "chaotic lines ending abruptly" regime.
-// MTN_S/MTN_SZ also define where peak apexes may sit (see PKF hard rules).
-const MTN_S: f32 = 2.0;
-const MTN_SZ: f32 = 3.0;
-
-fn lat_v(i: f32, j: f32, mk: f32) -> vec3<f32> {
-    let x = i * MTN_S;
-    let z = j * MTN_SZ;
-    return vec3<f32>(x, terrain_h(vec2<f32>(x, z), mk), z);
-}
-
-fn seg_d(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
-    let ab = b - a;
-    let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
-    return length(p - (a + ab * t));
+// Wire coverage (0..1 post-clamp) contributed by ONE mesh edge V0->V1 at this pixel: distance
+// from the pixel to the projected FINITE segment in pixels, analytic AA ramp of fixed pixel
+// half-width wpx (uniform weight — wires never thin to hairlines with depth). Beyond a vertex
+// the edge does not continue (no floating extensions); the whole-edge occlusion test at the
+// midpoint gates draw-vs-skip identically for every pixel. A traveling DATA PULSE modulates the
+// core along the edge's parametric t: brightness packets run V0->V1 over time, per-edge phase
+// hashed from its lattice id (ph), frozen exactly when flow=0.
+fn seg_wire(A: vec2<f32>, B: vec2<f32>, w0: vec3<f32>, w1: vec3<f32>,
+            q: vec2<f32>, ppu: f32, wpx: f32, mk: f32, ph: f32) -> f32 {
+    let ab = B - A;
+    let tr = dot(q - A, ab) / max(dot(ab, ab), 1e-9);   // unclamped segment parameter
+    var d = 0.0;
+    if (tr >= 0.0 && tr <= 1.0) {
+        d = length(A + ab * tr - q);                    // perpendicular distance INSIDE the edge
+    } else {
+        d = min(length(q - A), length(q - B));          // round vertex caps only
+        if (d * ppu > wpx) { return 0.0; }
+    }
+    let dc = d * ppu;
+    if (dc > wpx * 3.2 + 4.0) { return 0.0; }           // beyond glow reach: skip the probe
+    if (seg_hidden((w0 + w1) * 0.5, mk)) { return 0.0; }   // whole-edge coherence (midpoint probe)
+    let fl = clamp(u.p0.y, 0.0, 2.5);                   // data-flow speed (same knob as the floor pulses)
+    let trav = pow(max(sin(clamp(tr, 0.0, 1.0) * 6.0 - u.time * fl * 2.4 + ph * 43.0), 0.0), 9.0) * 0.7;
+    let core = clamp(1.0 - dc / wpx, 0.0, 1.0);
+    let glow = exp(-dc * dc / (wpx * wpx * 6.0)) * 0.24;
+    return min(core * (1.0 + trav) + glow, 1.0);
 }
 
 @fragment
@@ -215,26 +297,33 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             col = mix(col, disc, in_disc);
         }
 
-        // ---- 3D low-poly wireframe mountains: true pipeline (ref 6.png remake) ----
+        // ---- 3D quad-lattice wireframe range (pipeline notes above) ----
         let ppu = u.resolution.y * 0.5;               // pixels per normalized unit
-        let slope = q.y - hy;                         // > 0 everywhere in sky branch
+        let slope = q.y - hy;                         // > 0 everywhere in the sky branch
 
-        // March camera ray P(u) = (u*q.x, CAM_H + u*slope, u), forward depth u.
-        // Track gmax for silhouette coverage: positive => mountain pixel (~0 at edge).
-        let ceil_h = CAM_H + 40.0 * min(ridge_h, 2.0);     // above every possible peak tip even at Ridge height = max (tallest apex ~35 world units)
+        // March the camera ray P(u) = (u*q.x, CAM_H + u*slope, u), forward depth u.
+        // Track gmax = max over samples of (terrain - ray altitude)/u: positive => the
+        // ray pierces solid ground (mountain pixel; ~0 at the silhouette), negative =>
+        // it clears everything by that projected amount (drives edge AA + ridge rim).
+        let ceil_h = CAM_H + 60.0 * min(ridge_h, 2.0);     // above every possible peak tip
         let u_end = min((ceil_h - CAM_H) / max(slope, 1e-4), MTN_ZFAR);
-        var hu = -1.0;                                // forward depth of first hit (negative = miss)
-        var gmax = -1.0e4;                            // clearance metric for edge AA + ridge glow
+        var hu = -1.0;                                // forward depth of first surface hit (negative = miss)
+        var gmax = -1.0e4;                            // clearance metric for silhouette coverage + rim
         if (u_end > MTN_ZNEAR) {
-            let du = (MTN_ZFAR - MTN_ZNEAR) / 32.0;   // march step ~1.3 units
-            var ub = MTN_ZNEAR;                       // last sample above ground
+            let du = (MTN_ZFAR - MTN_ZNEAR) / 76.0;   // stride ~0.55 world units — sharp single-vertex
+                                                      // summit tips from the folded noise can be narrower
+                                                      // than the old cone-era ~1.3u stride, letting steep
+                                                      // rays slip BETWEEN spikes and land hu behind the
+                                                      // visual silhouette (bare band under the skyline);
+                                                      // every fold feature spans >= ~4 world-z, ample headroom
+            var ub = MTN_ZNEAR;                       // last sample still above ground
             var u = MTN_ZNEAR;
             loop {
                 if (u > u_end) { break; }
                 let alt = CAM_H + u * slope;          // ray altitude at depth u
                 let hgt = terrain_h(vec2<f32>(u * q.x, u), ridge_h);
                 gmax = max(gmax, (hgt - alt) / max(u, 1.0));
-                if (alt - hgt < 0.0) {                // first crossing — bisect precisely
+                if (alt - hgt < 0.0) {                // first crossing — bisect it precisely
                     var la = ub;
                     var lb = u;
                     for (var b = 0; b < 8; b = b + 1) {
@@ -253,83 +342,82 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // Coverage: hit pixels fully opaque; sky-side misses get ~1px soft band from gmax for clean 4K edges.
         let mtn_a = select(clamp(gmax * ppu / 1.2 + 0.5, 0.0, 1.0), 1.0, hu > 0.0);
 
-        // Traveling "data pulse": brightness wavefront running along mesh depth toward viewer (same direction/camera as floor grid). Static at flow=0.
-        let trav = pow(max(sin(hu * 0.42 + t * flow * 1.5), 0.0), 9.0) * 0.7;
-
         var mtn_col = vec3<f32>(0.0);
         if (hu > 0.0) {
-            // Resolve lattice cell containing hit — exact O(1), watertight.
-            let XH = hu * q.x;
-            let i0 = floor(XH / MTN_S);
-            let j0 = floor(hu / MTN_SZ);
-            let fx = XH / MTN_S - i0;
-            let fz = hu / MTN_SZ - j0;
+            // ---- true-mesh edge rasterization over a local vertex patch ----
+            let wx = hu * q.x;                     // world X of the marched hit point
+            let ic = i32(floor(wx / MTN_S));       // lattice column index containing the hit
+            let jr = i32(floor(hu / MTN_SZ));      // lattice depth-row index containing it
 
-            // Corners of cell, sampled on true surface (shared by neighbours).
-            let va = lat_v(i0,         j0,         ridge_h);
-            let vb = lat_v(i0 + 1.0,   j0,         ridge_h);
-            let vc = lat_v(i0 + 1.0,   j0 + 1.0,   ridge_h);
-            let vd = lat_v(i0,         j0 + 1.0,   ridge_h);
-
-            // Hashed diagonal per cell: A-C split or B-D split; pick containing tri.
-            let dg = step(0.5, hash12(vec2<f32>(i0 * 1.79 + 6.2, j0 * 2.43 + 8.9)));
-            var t0 = va;
-            var t1 = vb;
-            var t2 = vc;
-            if (dg < 0.5) {
-                if (fx < fz) { t1 = vc; t2 = vd; }    // tri A-C-D
-            } else {
-                if (fx + fz > 1.0) { t0 = vb; t1 = vc; t2 = vd; } // tri B-C-D
+            // Evaluate a 4x7 patch of surface vertices centred on the hit cell (both edge
+            // families draw only from this window). Vertices lie exactly ON y=terrain_h;
+            // the segment between neighbours is straight in 3D, so quads chord/sag over
+            // ridges exactly like real low-poly geometry.
+            var vw: array<vec3<f32>, 32>;          // vertex world positions   (iy*4 + ix)
+            var vp: array<vec2<f32>, 32>;          // their scene-space projections
+            for (var iy = 0; iy < 7; iy++) {
+                let zz = f32(jr - 3 + iy) * MTN_SZ;
+                for (var ix = 0; ix < 4; ix++) {
+                    let xx = f32(ic - 1 + ix) * MTN_S;
+                    let idx = iy * 4 + ix;
+                    // Crest capture: sample the surface at the half-cell neighbourhood and take
+                    // the max, so folded crest tips that rise between lattice points still get a
+                    // wire vertex ON them (flat ground is unaffected — own sample dominates).
+                    var hh = terrain_h(vec2<f32>(xx, zz), ridge_h);
+                    hh = max(hh, terrain_h(vec2<f32>(xx + MTN_S * 0.5, zz), ridge_h));
+                    hh = max(hh, terrain_h(vec2<f32>(xx - MTN_S * 0.5, zz), ridge_h));
+                    hh = max(hh, terrain_h(vec2<f32>(xx, zz + MTN_SZ * 0.5), ridge_h));
+                    hh = max(hh, terrain_h(vec2<f32>(xx, zz - MTN_SZ * 0.5), ridge_h));
+                    vw[idx] = vec3<f32>(xx, hh, zz);
+                    vp[idx] = proj(vw[idx], hy);
+                }
             }
 
-            // Facet fill: near-black violet with sparse dark tint variations via hash.
-            let fh = hash12(vec2<f32>(i0 * 1.79 + dg * 14.8, j0 * 2.43 + 8.9));
+            // Face fill: datamosh's near-black dark violet with rare hash tints; the efa2f7f-era
+            // whisper-cyan checkerboard-parity accent lives HERE (face casts only — geometry is
+            // pure magenta wire). Checkerboard parity ((i+j) even/odd alternates between orthogonal
+            // neighbours) guarantees adjacent cells can never BOTH light, so no panel clusters form.
             mtn_col = vec3<f32>(0.022, 0.006, 0.045); // base dark violet
-            if (fh > 0.87) { mtn_col += vec3<f32>(0.010, 0.035, 0.048); }   // sparse cyan tint
-            else if (fh < 0.12) { mtn_col += vec3<f32>(0.038, 0.008, 0.025); } // magenta accent
+            let fh = hash12(vec2<f32>(f32(ic) * 1.79 + 6.2, f32(jr) * 2.43 + 8.9));
+            if (fh > 0.87) { mtn_col += vec3<f32>(0.010, 0.035, 0.048); }        // sparse cyan tint
+            else if (fh < 0.12) { mtn_col += vec3<f32>(0.038, 0.008, 0.025); }   // magenta accent
+            let par_even = step(0.5, fract((f32(ic) + f32(jr)) * 0.5));
+            let cell_cy = par_even * step(0.90, hash12(vec2<f32>(f32(ic) * 2.17 + 4.9, f32(jr) * 1.73 + 7.3)));
+            if (cell_cy > 0.5) { mtn_col += vec3<f32>(0.006, 0.026, 0.034); }    // whisper teal cast on the dark face only
 
-            // Project triangle vertices with SHARED camera; measure point-to-segment distance in screen space.
-            let pa = proj(t0, hy);
-            let pb = proj(t1, hy);
-            let pc = proj(t2, hy);
-            let dmin = min(min(seg_d(q, pa, pb), seg_d(q, pb, pc)), seg_d(q, pc, pa));
+            // Wireframe: exact distance in PIXELS to each candidate edge's projected finite
+            // segment; analytic uniform-weight AA ramp; whole-edge occlusion probe; traveling
+            // data pulse along t. Rows and columns ONLY — the quad-cell borders (the merged
+            // long edge of each conceptual triangle pair) — so nothing but cell edges is ever
+            // drawn: never diagonals, never individual triangles.
+            let wpx = max(1.35, u.resolution.y * 0.0016);   // core half-width px (>= ~2.7px @1080p)
+            var acc = 0.0;
 
-            // Sliver guard ONLY: genuinely sub-pixel faces (area < a few px^2) would
-            // degenerate into disconnected dashes, so they get a minimal-area fade as
-            // anti-aliasing insurance. The old smoothstep(6.5, 13) threshold erased big
-            // mid-depth regions on the dense lattice — user saw that as wires ending
-            // abruptly; every real face now draws at full brightness.
-            let e1 = pb - pa;
-            let e2 = pc - pa;
-            let tri_px = abs(e1.x * e2.y - e1.y * e2.x) * 0.5 * ppu * ppu;
-            let wire_fade = smoothstep(2.0, 6.0, tri_px);
+            // Row family (constant-depth cell borders): straight segs V(i,j)->V(i+1,j). Per-edge
+            // pulse phase hashed from the edge's lattice id so packets desynchronize per wire.
+            // NOTE: no convergence-based LOD fade here — it erased rows exactly at convex crest
+            // tops and the compressed horizon skirt (bare caps / seam artifacts); fixed-width AA +
+            // occlusion probes keep dense rows clean on their own.
+            for (var iy = 0; iy < 7; iy++) {
+                for (var ix = 0; ix < 3; ix++) {
+                    let a = iy * 4 + ix;
+                    let ph = hash12(vec2<f32>(f32(ic - 1 + ix) * 1.618 + 2.3, f32(jr - 3 + iy) * 2.713 + 5.1));
+                    acc += seg_wire(vp[a], vp[a + 1], vw[a], vw[a + 1], q, ppu, wpx, ridge_h, ph);
+                }
+            }
 
-            // Uniform weight: fixed px half-width floor everywhere (never shrinks with
-            // perspective), fwidth AA that preserves edge intensity instead of thinning
-            // it. The old gradient-LOD dropout (clamp(1.8/fwidth)) and the distance haze
-            // fade are DELETED — they blanked whole stretches of wireframe ("chaotic,
-            // sometimes end abruptly"); horizon compression is handled by the sliver
-            // guard above instead.
-            let d_px = dmin * ppu;
-            let aa = max(fwidth(d_px), 0.35);
+            // Column family (constant-world-X cell borders): straight segs V(i,j)->V(i,j+1).
+            for (var iy = 0; iy < 6; iy++) {
+                for (var ix = 0; ix < 4; ix++) {
+                    let a = iy * 4 + ix;
+                    let ph = hash12(vec2<f32>(f32(ic - 1 + ix) * 1.618 + 11.9, f32(jr - 3 + iy) * 2.713 + 7.7));
+                    acc += seg_wire(vp[a], vp[a + 4], vw[a], vw[a + 4], q, ppu, wpx, ridge_h, ph);
+                }
+            }
 
-            // Magenta wire with bright core + tight glow (ref palette: dominant magenta/pink). Cyan accent on back rows per ref.
-            let r_px = max(1.35, u.resolution.y * 0.0016);   // core half-width px (>= ~2.7px @1080p; old 1.0 floor read as hairlines)
-            let core = 1.0 - smoothstep(r_px - aa, r_px + aa, d_px);
-            let glow_wire = exp(-d_px * d_px / (r_px * r_px * 6.0)) * 0.28;
-
-            // Cyan presence kept WHISPER-SUBTLE per ref (dark violet-black faces dominate): accent cells only get a faint teal CAST on their dark fill plus a slight cool nudge on their wires — never saturated panels. Checkerboard parity ((i0+j0) even/odd alternates between orthogonal neighbours) guarantees adjacent cells can never BOTH light, so no panel clusters form; threshold ~10% of eligible parity keeps it rare (~5% of faces).
-            let back_mask = smoothstep(34.0, 50.0, hu);     // genuinely far hits lean very slightly cyan (mostly hidden behind front rows anyway)
-            let par_even = step(0.5, fract((i0 + j0) * 0.5));
-            let cell_cy = par_even * step(0.90, hash12(vec2<f32>(i0 * 2.17 + 4.9, j0 * 1.73 + 7.3)));
-            if (cell_cy > 0.5) { mtn_col += vec3<f32>(0.006, 0.026, 0.034); }   // faint teal cast on the dark face only
-            let cyan_amt = clamp(back_mask * 0.30 + cell_cy * (1.0 - back_mask) * 0.28, 0.0, 0.4);
-            let wire_mix = mix(WIRE_PINK, vec3<f32>(0.30, 0.72, 0.95), cyan_amt);
-
-            // Clamp the total so overlapping wires + the traveling data pulse saturate to
-            // pure magenta rather than accumulating toward white/hot at junctions.
-            let wi = min(core * (1.0 + trav) + glow_wire, 1.0) * wire_fade;
-            mtn_col += wire_mix * wi;
+            // Overlapping wires clamp to ONE unit of pure magenta — they never accumulate toward
+            // white at junctions (single color scaled by a clamped scalar).
+            mtn_col += WIRE_PINK * min(acc, 1.0);
         }
 
         // Composite opaque range over sky/stars/sun (mountains occlude everything).
