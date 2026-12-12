@@ -3,7 +3,10 @@
 //! Coordinate convention (same as arctic_light after its sign fix):
 //! `p.y = -p.y` puts us in "sky-up" space, so +y is the TOP of the screen and
 //! gravity moves features toward -y (screen DOWN). Runnel water pools flow
-//! downward; runner drops slide down leaving wakes above them.
+//! downward; runner drops slide down trailing only satellite residue beads —
+//! v6 removed the wet-wake streaks per user feedback and added pop-free
+//! pairwise merging when two runner circles overlap (plus a ×0.9 speed rule
+//! for runners riding a runnel's static water mass).
 //!
 //! v5 rework (vs v4's flat-dot complaint): droplets are no longer shaded blobs
 //! with a pin highlight — every bead is treated as a small optical system:
@@ -55,8 +58,25 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-fn hash11(p: f32) -> f32 { return fract(sin(p * 127.1) * 43758.5453); }
-fn hash12(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
+// Precision-safe integer-free hashes (Hoskins "hash without sine"). The old
+// fract(sin(dot)·43758) form lost precision once its argument grew past a few
+// thousand radians — which happened exactly on the runnel lanes whose noise is
+// sampled along a constant-x vertical line. Degraded hash values turned value
+// noise into piecewise-constant plateaus, so channel banks jittered sideways in
+// ~140px-tall staircase bands with axis-aligned edges (the "misaligned static
+// trails" reviewers flagged). These hashes stay well-conditioned at any input
+// magnitude, on every driver. Layouts re-roll once vs v5; statistical character
+// is unchanged (every call site just thresholds/mixes a [0,1) value).
+fn hash11(p: f32) -> f32 {
+    var q = fract(vec3<f32>(p) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+fn hash12(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
 
 fn vnoise(p: vec2<f32>) -> f32 {
     let i = floor(p);
@@ -568,13 +588,55 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // ================= runner drops (big drops sliding DOWN) ===================
+    // v6 rework per user feedback + Image 3.png reference:
+    //  * The wet-wake streak (dark band + bright edge walls above the head) is
+    //    REMOVED. Only the irregular satellite residue beads remain trailing a
+    //    sliding drop — they are independent micro-beads, not part of a wake.
+    //  * Pairwise merging: when two runner circles overlap (centre distance <
+    //    sum of radii) the larger absorbs the smaller; merged radius =
+    //    R_big + 0.5·R_small. The merge weight ramps smoothly from first touch
+    //    (w=0 at dj == rsum) to full absorption 25% deeper, so growth/fade is
+    //    C¹ — no popping or flicker between frames, and separation elastically
+    //    reverses it with the same smoothness. Roles are deterministic (bigger
+    //    radius wins; ties go to the lower index), evaluated identically from
+    //    both sides of every pair, so merged state is consistent per pixel.
+    //  * Velocity spec: merging never modifies trajectories here — positions are
+    //    closed-form functions of t — so a running+running merge keeps max
+    //    velocity with no penalty, by construction. Running+STATIC merges use
+    //    the ×0.9 rule: a runner whose FIXED lane corridor overlaps an active
+    //    runnel bank band slides at 90% speed for its whole traversal. The lane
+    //    overlap is time-invariant (both lanes are constants), so the slower
+    //    rate changes the cycle frequency only — positions stay continuous and
+    //    no mid-cycle speed jump can pop.
+    let strkR = u.p2.x;
+    let Nfr = max(strkR, 0.4) * clamp(u.aspect, 0.62, 2.4);
+    var rposA: array<vec4<f32>, 8>; // head x,y / base radius / life alpha (r=0 ⇒ inactive slot)
+    var rposB: array<vec4<f32>, 8>; // lane_x / wobAmp / fast flag / —
     for (var i = 0; i < 8; i++) {
-        if (f32(i) >= runners) { break; }
         let fi = f32(i);
+        let liveK = select(0.0, 1.0, fi < runners);
         let lane_x = mix(-u.aspect * 0.85, u.aspect * 0.85, hash11(fi * 13.7 + 4.2));
         let fast = step(0.74, hash11(fi * 7.9 + 2.2));
         let hSpd = hash11(fi * 5.1);
-        let speed = mix(mix(0.055, 0.12, hSpd), mix(0.20, 0.32, hSpd), fast) * fall_k;
+
+        // Running+static test — does this fixed lane corridor ride a runnel?
+        var slowK = 1.0;
+        if (strkR > 0.05) {
+            let axWr = u.aspect * 0.98;
+            let uIdx = (lane_x / axWr * 0.5 + 0.5) * Nfr - 0.5;
+            for (var k = -1; k <= 1; k++) {
+                let lj = floor(uIdx) + f32(k);
+                if (lj < -0.001 || lj > Nfr + 0.001) { continue; }
+                if (hash11(lj * 7.31 + 2.7) < 0.16) { continue; } // same dry-lane gate as channel paint
+                let lx = mix(-axWr, axWr, clamp((lj + 0.5) / Nfr, 0.0, 1.0))
+                       + (hash11(lj * 3.9 + 8.1) - 0.5) * (2.0 * axWr / Nfr) * 0.4;
+                // Worst-case pooled half-width ≈ 0.052·1.6 ≈ 0.083 plus the inner
+                // satellite fringe → a 0.13 corridor counts as "rides the runnel".
+                if (abs(lane_x - lx) < 0.13) { slowK = 0.9; }
+            }
+        }
+
+        let speed = mix(mix(0.055, 0.12, hSpd), mix(0.20, 0.32, hSpd), fast) * fall_k * slowK;
         let seed = hash11(fi * 9.3);
         let cyc = fract(t * speed * 0.55 + seed);
         let travel = clamp(cyc / 0.82, 0.0, 1.0);
@@ -582,38 +644,70 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let wobAmp = mix(1.0, 1.6, fast);
         let wob = (sin(head_y * 7.0 + fi * 6.1) * 0.035
                  + sin(head_y * 17.0 + fi * 2.3) * 0.014) * wobAmp;
-        let head_x = lane_x + wob;
         let rAlpha = smoothstep(0.0, 0.05, cyc) * (1.0 - smoothstep(0.95, 1.0, cyc));
-
         let r_head = mix(0.065, 0.105, hash11(fi * 3.3)) * mix(1.0, 0.85, fast);
-        let head = vec2<f32>(head_x, head_y);
+        rposA[i] = vec4<f32>(lane_x + wob, head_y, r_head * liveK, rAlpha * liveK);
+        rposB[i] = vec4<f32>(lane_x, wobAmp, fast, 0.0);
+    }
+
+    for (var i = 0; i < 8; i++) {
+        if (f32(i) >= runners) { break; }
+        let fi = f32(i);
+        let rs = rposA[i];
+        let rb = rposB[i];
+        let lane_x = rb.x;
+        let wobAmp = rb.y;
+
+        // --- pairwise merge resolution (see header comment for the rules) ----
+        var growR = 0.0;    // radius gained from absorbed smaller drops
+        var survive = 1.0;  // visibility factor when a larger drop absorbs this one
+        for (var j = 0; j < 8; j++) {
+            if (j == i) { continue; }
+            let rj = rposA[j];
+            if (rj.z <= 1e-5 || rj.w <= 1e-3) { continue; }   // inactive or fully faded slot
+            let dj = distance(rs.xy, rj.xy);
+            let rsum = rs.z + rj.z;
+            // Weight: 0 exactly at first contact (dj == rsum), 1 once circles
+            // overlap by a quarter of their combined radius. smoothstep's flat
+            // ends make the whole ramp C¹ — merging can never pop.
+            let wgt = 1.0 - smoothstep(rsum * 0.75, rsum, dj);
+            let iWins = rs.z > rj.z || (rs.z == rj.z && fi < f32(j));
+            if (iWins) { growR += 0.5 * rj.z * wgt; }   // R_merged = R_big + ½·R_small
+            else       { survive *= 1.0 - wgt; }
+        }
+        let rE = rs.z + growR;              // merged lens radius
+        let aE = rs.w * survive;            // merged lifecycle alpha
+
+        let head = vec2<f32>(rs.x, rs.y);
         let dvec = p - head;
-        if (rAlpha > 0.02 && abs(dvec.x) < r_head * 2.4 && dvec.y > -r_head * 2.2 && dvec.y < 0.68) {
-            let stR = mix(1.30, 1.55, fast);
-            let tlR = r_head * mix(1.8, 3.6, hash11(fi * 4.9)) * max(tailP, 0.2) * (1.0 + fast);
-            let aTear = teardrop_alpha(dvec, r_head, min(tlR, 0.55), fi * 3.7 + head_y, stR);
+        if (aE > 0.02 && abs(dvec.x) < rE * 2.4 && dvec.y > -rE * 2.2 && dvec.y < 0.68) {
+            let stR = mix(1.30, 1.55, rb.z);
+            let tlR = rs.z * mix(1.8, 3.6, hash11(fi * 4.9)) * max(tailP, 0.2) * (1.0 + rb.z);
+            let aTear = teardrop_alpha(dvec, rE, min(tlR * (rE / max(rs.z, 1e-4)), 0.55),
+                                       fi * 3.7 + head.y, stR);
             if (aTear > 0.004) {
-                let hd = length(vec2<f32>(dvec.x, dvec.y / stR)) / r_head;
+                let hd = length(vec2<f32>(dvec.x, dvec.y / stR)) / rE;
                 let refr = lens_sample(p, head, clamp(hd, 0.0, 1.2), glow * 1.5,
                                        blurAmt, warmthP, orbSz, depth);
                 col_bg = mix(col_bg,
-                             drop_shade(refr, dvec, clamp(hd, 0.0, 1.2), r_head, 1.45, 1.0),
-                             rAlpha * aTear);
+                             drop_shade(refr, dvec, clamp(hd, 0.0, 1.2), rE, 1.45, 1.0),
+                             aE * aTear);
             }
         }
 
-        // Trail ABOVE the head: dark wet streak + irregular satellite droplets.
+        // Satellite residue beads ABOVE the head — kept from v5, but now they are
+        // the ONLY thing trailing the runner (the dark wet streak + its bright edge
+        // walls were deleted per feedback). Bead slabs quantise `up` so each 1/34
+        // band gets one laterally-scattered micro-bead; fadeT → 0 at the trail end
+        // keeps their disappearance C¹-smooth.
+        let head_y = rs.y;
+        let head_x = rs.x;
         let up = p.y - head_y;
-        let trailL = mix(0.38, 0.85, fast);
-        if (up > 0.0 && up < trailL && abs(p.x - head_x) < 0.095 && rAlpha > 0.02) {
+        let trailL = mix(0.38, 0.85, rb.z);
+        if (up > 0.0 && up < trailL && abs(p.x - head_x) < 0.26 && aE > 0.02) {
             let fadeT = pow(1.0 - up / trailL, 1.5);
             let wobT = (sin(p.y * 7.0 + fi * 6.1) * 0.035 + sin(p.y * 17.0 + fi * 2.3) * 0.014) * wobAmp;
-            let dxT = p.x - (lane_x + wobT);
-            let wTrail = mix(r_head * 0.55, r_head * 0.20, up / trailL);
-            let widthK = 1.0 - smoothstep(wTrail * 0.30, wTrail, abs(dxT));
-            col_bg *= 1.0 - 0.40 * fadeT * widthK * rAlpha;
-            let edge = smoothstep(0.010, 0.0, abs(abs(dxT) - wTrail * 0.62));
-            col_bg += vec3<f32>(0.30, 0.34, 0.42) * edge * fadeT * fadeT * 0.35 * rAlpha;
+            let wTrail = mix(rs.z * 0.55, rs.z * 0.20, up / trailL);
 
             // Satellite residue beads with irregular lateral scatter.
             let bead_y = floor(up * 34.0);
@@ -627,7 +721,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     let rnB2 = length(dvb) / max(rBd, 1e-4);
                     if (rnB2 < 1.55) {
                         col_bg = bead_paint(col_bg, dvb, rnB2, rBd,
-                                            mix(0.3, 0.8, fract(bh * 13.3)) * fadeT, fadeT * rAlpha);
+                                            mix(0.3, 0.8, fract(bh * 13.3)) * fadeT, fadeT * aE);
                     }
                 }
             }
