@@ -1,6 +1,13 @@
-//! DATA MOSH — retro synthwave "wireframe data landscape", v8: mountains remade as a true regular
+//! DATA MOSH — retro synthwave "wireframe data landscape", GPU-baked v3: mountains remade as a true regular
 //! QUAD LATTICE draped over a Perlin-noise heightfield, ported from the approved retrowave
-//! implementation (same pipeline, datamosh identity preserved):
+//! implementation (same pipeline, datamosh identity preserved). 2026-12 GPU-optimization pass:
+//! the static part of the heightfield is baked once per pipeline build into an RGBA32F grid
+//! (.r/.g = S1/S0 components — see terrain_static); the march / bisection / occlusion probes /
+//! crest-capture vertex patch keep calling the SAME terrain_h(xz, mk) signature, whose body is
+//! now one bilinear fetch + the analytic sun-valley dip (one exp). The valley reads u.p0.w and
+//! is deliberately NEVER baked — every sun-offset value tracks exactly, no rebakes. Everything
+//! else (wire shading, traveling pulses, whisper-cyan accents, magenta clamp, sky/floor/post)
+//! is byte-identical to the approved analytic version:
 //!   * mountains = SMOOTH UNFOLDED long-wavelength Perlin hills (crest tops span many vertices —
 //!     never a lone single-vertex spire) plus TWO low-weight folded ridge layers for subtle
 //!     undulation, under a multiplicative composition GAIN envelope — NO cone tables. Anchors
@@ -29,6 +36,278 @@
 //! parametric t with per-edge phase hashed from its lattice id, static at flow=0. Banded sun,
 //! floor grid + pulses, sky/stars, grain/vignette and all params/metadata are untouched.
 
+use crate::engine::{EffectRes, EngineError, GpuContext};
+
+/// Baked-grid texel size in world units (both axes). Same shipped point as the retrowave
+/// trade-off curve (see /tmp/opencode/gpu_opt_retrowave/REPORT.md): residual diff is
+/// dominated by thin-structure sensitivity, bench cost is nearly flat across an 8x step
+/// range (not bandwidth-bound), so ship the finest affordable step (~103 MiB VRAM at this
+/// extent). Overridable via BLACKWALL_BAKE_STEP for QA sweeps.
+const BAKE_STEP_DEFAULT: f32 = 0.0625;
+
+/// World extent covered by the `terra` bake. The marched depth range is
+/// [MTN_ZNEAR=16, MTN_ZFAR=58]; world-X reach is |q.x|*z with z <= ~64 and |q.x| <= aspect,
+/// so ±224 covers every aspect up to ~3.5 (all realistic wallpaper geometries) plus the
+/// crest-capture vertex patch's half-cell taps (which reach z ~ [10.6, 63.2] and one cell of
+/// X overhang past the marched extent). Samples outside degrade gracefully (clamp-to-edge).
+const BAKE_X0: f32 = -224.0;
+const BAKE_X1: f32 = 224.0;
+const BAKE_Z0: f32 = 8.0;
+const BAKE_Z1: f32 = 64.0;
+
+/// WGSL mirror of the struct inside EFFECT.wgsl's //#BAKE_MAP markers; field order/types
+/// MUST match (all scalars are 4 bytes — no padding surprises; checked by debug_assert).
+#[repr(C)]
+struct BakeMap {
+    terra_x0: f32,
+    terra_z0: f32,
+    terra_dx: f32,
+    terra_dz: f32,
+    terra_w: u32,
+    terra_h: u32,
+    terra_ux: f32, // 1 / (terra_dx * terra_w) — world-X to normalized-uv scale
+    terra_uz: f32, // 1 / (terra_dz * terra_h)
+}
+
+/// Bake-pass fragment body: the static heightfield components (S1,S0) at each texel center.
+/// Compiled together with the BakeMap decl + the shader's own terrain core (extracted from
+/// EFFECT.wgsl between //#BAKE markers — single source of truth; no Uniforms needed because
+/// the static field is param-free by construction).
+const BAKE_TERRA_MAIN: &str = r#"
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    // `frag.xy` is ALREADY the pixel-center coordinate (texel index + 0.5) — map it
+    // directly, so texel j holds f at exactly x0+(j+0.5)*dx: the convention terra_at's
+    // sampler math assumes. (Adding another +0.5 here would shift every baked value by a
+    // half texel, which bilinear sampling then can't undo.)
+    let x = bm.terra_x0 + frag.x * bm.terra_dx;
+    let z = bm.terra_z0 + frag.y * bm.terra_dz;
+    let s = terrain_static(vec2<f32>(x, z));
+    return vec4<f32>(s.r, s.g, 0.0, 1.0);
+}
+"#;
+
+/// Fullscreen triangle for the bake pass (same shape as the engine's effect VS).
+const BAKE_VS: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    return vec4<f32>(pos[index], 0.0, 1.0);
+}
+"#;
+
+const BAKE_CORE_START: &str = "//#BAKE_CORE_START";
+const BAKE_CORE_END: &str = "//#BAKE_CORE_END";
+const BAKE_MAP_START: &str = "//#BAKE_MAP_START";
+const BAKE_MAP_END: &str = "//#BAKE_MAP_END";
+
+/// Extract the inclusive text between two marker comments from `src`.
+fn extractmarked<'a>(src: &'a str, start: &str, end: &str) -> Result<&'a str, EngineError> {
+    let i = src.find(start).ok_or_else(|| EngineError(format!("datamosh wgsl: missing {start}")))?;
+    let j = src.find(end).ok_or_else(|| EngineError(format!("datamosh wgsl: missing {end}")))?;
+    if j < i {
+        return Err(EngineError("datamosh wgsl: bake markers out of order".into()));
+    }
+    Ok(&src[i..j + end.len()])
+}
+
+/// Assemble the bake-pipeline fragment shader: BakeMap struct + binding-0 decl and the
+/// terrain core, both extracted verbatim from EFFECT.wgsl, followed by `main_src`.
+fn bake_shader(main_src: &str) -> Result<String, EngineError> {
+    let map = extractmarked(EFFECT.wgsl, BAKE_MAP_START, BAKE_MAP_END)?;
+    let core = extractmarked(EFFECT.wgsl, BAKE_CORE_START, BAKE_CORE_END)?;
+    Ok(format!(
+        "{map}\n@group(0) @binding(0) var<uniform> bm: BakeMap;\n{core}\n{main_src}"
+    ))
+}
+
+/// Build datamosh's baked companion resource: the dense static-heightfield texture (S1,S0
+/// channels), rendered once on the GPU with the shader's own analytic terrain code. The
+/// sun-valley dip is deliberately NOT baked — it reads u.p0.w and stays analytic per
+/// sample at runtime, so every sun-offset value tracks exactly with zero rebakes. Called
+/// once per pipeline build — never on the render hot path.
+pub fn build_gpu_res(ctx: &GpuContext) -> Result<EffectRes, EngineError> {
+    // QA sweep knob (diagnostics only): baked texel size in world units.
+    let step = std::env::var("BLACKWALL_BAKE_STEP")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && (0.02..=1.0).contains(s))
+        .unwrap_or(BAKE_STEP_DEFAULT);
+
+    let terra_w = (((BAKE_X1 - BAKE_X0) / step).ceil() as u32).max(2);
+    let terra_h = (((BAKE_Z1 - BAKE_Z0) / step).ceil() as u32).max(2);
+    let terra_dx = (BAKE_X1 - BAKE_X0) / terra_w as f32;
+    let terra_dz = (BAKE_Z1 - BAKE_Z0) / terra_h as f32;
+
+    debug_assert_eq!(std::mem::size_of::<BakeMap>(), 32); // WGSL struct: eight 4-byte scalars
+
+    let map = BakeMap {
+        terra_x0: BAKE_X0,
+        terra_z0: BAKE_Z0,
+        terra_dx,
+        terra_dz,
+        terra_w,
+        terra_h,
+        terra_ux: 1.0 / (terra_dx * terra_w as f32),
+        terra_uz: 1.0 / (terra_dz * terra_h as f32),
+    };
+
+    let aux_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("datamosh-bakemap"),
+        size: std::mem::size_of::<BakeMap>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(
+        &aux_buffer,
+        0,
+        // Safe: BakeMap is #[repr(C)] and contains only plain scalars.
+        unsafe {
+            std::slice::from_raw_parts(
+                &map as *const BakeMap as *const u8,
+                std::mem::size_of::<BakeMap>(),
+            )
+        },
+    );
+
+    // RGBA32F: renderable + filterable everywhere (plain R32F is not a Vulkan
+    // color-attachment format). .r carries S1, .g carries S0.
+    let fmt = wgpu::TextureFormat::Rgba32Float;
+    let terra_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("datamosh-terra"),
+        size: wgpu::Extent3d { width: terra_w, height: terra_h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    // Bake layout: just the shared constant block at binding 0.
+    let bake_layout = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("datamosh-bake-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let bake_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("datamosh-bake-bg"),
+        layout: &bake_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: aux_buffer.as_entire_binding(),
+        }],
+    });
+
+    let vs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("datamosh-bake-vs"),
+        source: wgpu::ShaderSource::Wgsl(BAKE_VS.into()),
+    });
+    let bake_pipeline_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("datamosh-bake-layout"),
+        bind_group_layouts: &[Some(&bake_layout)],
+        immediate_size: 0,
+    });
+
+    let src = bake_shader(BAKE_TERRA_MAIN)?;
+    let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let fs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("datamosh-bake-terra"),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("datamosh-bake-terra"),
+        layout: Some(&bake_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vs,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fs,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: fmt,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    {
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let view = terra_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("datamosh-bake-terra"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bake_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        ctx.queue.submit(Some(encoder.finish()));
+    }
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        return Err(EngineError(format!("datamosh bake 'terra' failed: {err}")));
+    }
+
+    // Binding 3's sampler is part of the generic EffectRes layout; datamosh samples via
+    // manual textureLoad (binding 1) and never uses it. Binding 2 has no second texture —
+    // a spare view of `terra` satisfies the generic bind-group wiring harmlessly.
+    let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("datamosh-terra-smp"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    Ok(EffectRes {
+        tex_primary_view: terra_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        tex_secondary_view: terra_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        sampler,
+        aux_buffer,
+    })
+}
+
 pub const EFFECT: super::Effect = super::Effect {
     id: "datamosh",
     name: "Data Mosh",
@@ -45,7 +324,52 @@ struct Uniforms {
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var terra_tex: texture_2d<f32>;
 
+//#BAKE_MAP_START
+// Baked-grid mapping constants — filled at runtime from the Rust BakeMap struct
+// (world extent, texel size). Also compiled into the bake pass (extracted verbatim —
+// single source of truth, baked values cannot drift from the runtime math).
+struct BakeMap {
+    terra_x0: f32,
+    terra_z0: f32,
+    terra_dx: f32,
+    terra_dz: f32,
+    terra_w: u32,
+    terra_h: u32,
+    terra_ux: f32, // 1 / (terra_dx * terra_w) — world-X to normalized-texel scale
+    terra_uz: f32,
+}
+//#BAKE_MAP_END
+
+@group(0) @binding(4) var<uniform> bm: BakeMap;
+
+// Bilinear fetch of the baked STATIC heightfield components (S1,S0) — see terrain_h for
+// the factorization. Manual 4-tap textureLoad on the non-filterable RGBA32F view: float32
+// linear filtering is not guaranteed across adapters, and explicit loads are
+// bit-deterministic everywhere anyway (~20 ALU/fetch vs hundreds for analytic noise).
+fn terra_at(x: f32, z: f32) -> vec2<f32> {
+    let w = f32(bm.terra_w);
+    let h = f32(bm.terra_h);
+    // Continuous texel coordinate (texel centers at integers), clamped to the grid.
+    let fx = clamp((x - bm.terra_x0) * (bm.terra_ux * w) - 0.5, 0.0, w - 1.0);
+    let fz = clamp((z - bm.terra_z0) * (bm.terra_uz * h) - 0.5, 0.0, h - 1.0);
+    let i0 = i32(fx);
+    let j0 = i32(fz);
+    let ax = fx - f32(i0);
+    let az = fz - f32(j0);
+    let i1 = min(i0 + 1, i32(bm.terra_w) - 1);
+    let j1 = min(j0 + 1, i32(bm.terra_h) - 1);
+    let t00 = textureLoad(terra_tex, vec2<i32>(i0, j0), 0);
+    let t10 = textureLoad(terra_tex, vec2<i32>(i1, j0), 0);
+    let t01 = textureLoad(terra_tex, vec2<i32>(i0, j1), 0);
+    let t11 = textureLoad(terra_tex, vec2<i32>(i1, j1), 0);
+    let s1 = mix(mix(t00.r, t10.r, ax), mix(t01.r, t11.r, ax), az);
+    let s0 = mix(mix(t00.g, t10.g, ax), mix(t01.g, t11.g, ax), az);
+    return vec2<f32>(s1, s0);
+}
+
+//#BAKE_CORE_START
 // ---------- hashes (fract-only, no sin-dot: stable at any scale) ----------
 
 fn hash12(p: vec2<f32>) -> f32 {
@@ -141,25 +465,32 @@ const PEDW: f32 = 0.13;   // perspective pedestal (apparent): solid skirt fannin
 // disc's lower-edge corners, every band stays readable ("make the sun visible without carving a
 // hole"). The pedestal keeps a small floor inside the dip so the near-field drape into the
 // horizon glow stays continuous instead of collapsing to dead-flat.
-const VALLEY_A: f32 = 0.66;    // dip depth: fraction of total gain removed at the disc's column (soft — floor keeps ~34%)
-const VALLEY_WN: f32 = 1.05;   // gaussian width in PROJECTED columns (u = x/z): wider than the sun (~2.5x its radius)
 const PED_FLOOR: f32 = 0.25;   // pedestal retained inside the dip core (drape continuity)
 
-fn sun_valley(xz: vec2<f32>) -> f32 {
-    let col = xz.x / max(xz.y, 1.0);   // screen column of this world point (same projection as pixels)
-    return 1.0 - VALLEY_A * exp(-pow((col - u.p0.w) / VALLEY_WN, 2.0));
-}
-
-fn mtn_gain(xz: vec2<f32>) -> f32 {
+// Composition GAIN envelope WITHOUT the valley dip — pure function of world position, so it
+// bakes. (Original mtn_gain multiplied this by sun_valley at the end; that factor moved to
+// runtime because it reads u.p0.w — see terrain_static/terrain_h factorization below.)
+fn mtn_env(xz: vec2<f32>) -> f32 {
     var g = 0.56
           + 1.12 * exp(-pow((xz.x - 15.0) / 15.0, 2.0) - pow((xz.y - 27.0) / 13.5, 2.0))       // tall center-right mass (sun sits left-of-center here)
           + 0.95 * exp(-pow((xz.x + 29.0) / 12.5, 2.0) - pow((xz.y - 25.5) / 12.0, 2.0))       // tall left chain (mostly carved by the sun valley — frames its west rim)
           + 0.88 * exp(-pow((xz.x - 36.0) / 13.0, 2.0) - pow((xz.y - 27.5) / 12.5, 2.0));      // tall right chain
-    g += 0.60 * smoothstep(26.0, 58.0, xz.y);   // far wall: back rows tower into a blocking range ...
-    return g * sun_valley(xz);                  // ... then the whole envelope gets the sun-valley dip (multiplicative — stays pure gain)
+    g += 0.60 * smoothstep(26.0, 58.0, xz.y);   // far wall: back rows tower into a blocking range
+    return g;
 }
 
-fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
+// ---- STATIC heightfield components baked once per pipeline build (this whole region is the
+// //#BAKE_CORE the bake passes compile). The full heightfield factors EXACTLY as
+//     terrain_h(xz, mk) = mk * ( sun_valley(xz, u.p0.w) * S1(xz) + S0(xz) ),
+// obtained by expanding the original expression: the valley dip V multiplies BOTH the
+// noise*envelope term and the pedestal skirt's variable part, so it cannot live inside
+// either baked channel — everything else (Perlin stack, chains/wall envelope, ramp/taper)
+// is parameter- and time-invariant and rides the texture. Grouping differs from the
+// original association order at the ulp level only; V itself stays analytic per sample,
+// so the live sun-offset param (u.p0.w) tracks EXACTLY — nothing valley-dependent is baked:
+//   S1 = nz*z*( HCAP*env*h + (1-PED_FLOOR)*PEDW*ramp )   — the part V scales
+//   S0 = nz*z*( PED_FLOOR*PEDW*ramp )                    — pedestal floor inside the dip
+fn terrain_static(xz: vec2<f32>) -> vec2<f32> {
     // TOP LEVEL — smooth, UNFOLDED long-wavelength Perlin: the main hills and valleys. C2
     // quintic noise has no creases at all, so hilltops are broad rounded-elegant rises whose
     // tops span many lattice vertices — a tent-fold here could cusp into isolated single-vertex
@@ -174,13 +505,33 @@ fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
           + 0.13 * (1.0 - abs(pnoise(xz * vec2<f32>(1.0 / 5.6, 1.0 / 5.2) + vec2<f32>(15.9, -6.3))));
     h = h / 1.39;                                        // weighted sum ~[0,1]
     // Pedestal spread over a longer Z (gentler skirt gradient => squarer near-field quads) ...
-    // ... and scaled down inside the sun valley (with a small floor) so the skirt cannot draw
-    // a low ridge across the disc's bottom limb while the drape into the glow stays continuous.
-    let ped = PEDW * (34.0 / (xz.y + 18.0)) * (PED_FLOOR + (1.0 - PED_FLOOR) * sun_valley(xz));
+    let ramp = PEDW * (34.0 / (xz.y + 18.0));
     // ... and the near-edge taper stretched across ~2x more world-Z before height kicks in, so
     // the first visible rows climb gradually instead of rearing up as tall vertical rectangles.
     let nz = smoothstep(MTN_ZNEAR + 0.5, MTN_ZNEAR + 17.0, xz.y);
-    return nz * mk * xz.y * (HCAP * mtn_gain(xz) * h + ped);
+    let s1 = nz * xz.y * (HCAP * mtn_env(xz) * h + (1.0 - PED_FLOOR) * ramp);
+    let s0 = nz * xz.y * (PED_FLOOR * ramp);             // drape-continuity floor inside the dip
+    return vec2<f32>(s1, s0);
+}
+//#BAKE_CORE_END
+
+// ---- SUN VALLEY — RUNTIME ANALYTIC (the one dynamic terrain input; never baked) ----
+const VALLEY_A: f32 = 0.66;    // dip depth: fraction of total gain removed at the disc's column (soft — floor keeps ~34%)
+const VALLEY_WN: f32 = 1.05;   // gaussian width in PROJECTED columns (u = x/z): wider than the sun (~2.5x its radius)
+
+fn sun_valley(xz: vec2<f32>) -> f32 {
+    let col = xz.x / max(xz.y, 1.0);   // screen column of this world point (same projection as pixels)
+    return 1.0 - VALLEY_A * exp(-pow((col - u.p0.w) / VALLEY_WN, 2.0));
+}
+
+// Full heightfield at runtime: one bilinear fetch of the baked static components + the
+// analytic valley dip for the CURRENT sun-offset param (one exp — cheap). Exact for every
+// u.p0.w value: the sweep-sensitive part is applied per-sample, never baked in. Every call
+// site (march / bisection / occlusion probes / crest-capture vertex patch) keeps using this
+// identical signature, so all of that code is unchanged from the analytic original.
+fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
+    let s = terra_at(xz.x, xz.y);   // (S1, S0) static components
+    return mk * (sun_valley(xz) * s.r + s.g);
 }
 
 // Lattice spacing: slightly denser than the retrowave template per MountainReferences

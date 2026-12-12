@@ -7,7 +7,9 @@
 //! A control channel (mpsc) lets another thread — e.g. the TUI — switch
 //! effects or tune parameters live.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
@@ -574,6 +576,10 @@ struct RunState {
     #[allow(dead_code)]
     layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    /// Baked companion resources for effects that need them (kept alive with the
+    /// group; None for pure-shader effects).
+    #[allow(dead_code)]
+    res: Option<crate::engine::EffectRes>,
 }
 
 fn build_run_state(
@@ -582,9 +588,10 @@ fn build_run_state(
     format: wgpu::TextureFormat,
     effect: &effects::Effect,
 ) -> Result<RunState, EngineError> {
-    let (pipeline, layout) = crate::engine::build_pipeline(ctx, effect.id, effect.wgsl, format)?;
-    let bind_group = ubo.create_bind_group(ctx, "run-bg", &layout);
-    Ok(RunState { pipeline, layout, bind_group })
+    let (pipeline, layout, res) = crate::engine::build_effect_pipeline(ctx, effect, format)?;
+    let bind_group =
+        crate::engine::create_effect_bind_group(ctx, ubo, "run-bg", &layout, res.as_ref());
+    Ok(RunState { pipeline, layout, bind_group, res })
 }
 
 /// Live wallpaper content on one output: an effect pipeline or an image stack.
@@ -612,6 +619,222 @@ fn resolve_fit(fit: &ImageFit) -> (crate::images::Scaling, crate::images::Anchor
     };
     let anchor_cfg = fit.anchor.as_deref().unwrap_or(cfg.image_anchor.as_str());
     (scaling, crate::images::Anchor::from_name(anchor_cfg))
+}
+
+// ------------------------ opt-in GPU telemetry (BLACKWALL_GPU_STATS) -------------------------
+// Diagnostic instrumentation for the GPU-optimization pass; compiled in but completely dormant
+// unless BLACKWALL_GPU_STATS is set to something other than "0" (then GpuContext also requests
+// wgpu::Features::TIMESTAMP_QUERY). Enabled behavior: every presented frame's render pass writes
+// a begin/end GPU timestamp pair; the PREVIOUS frame's query set is resolved with a one-frame lag
+// into a ring of staging buffers, and each buffer's map_async callback (drained by the loop's
+// existing ctx.tick()) folds its delta into an atomic accumulator. Nothing ever waits on the GPU:
+// resolves are submitted as ordinary commands and reads happen only once their mapping is ready.
+// If timestamp queries are unsupported, falls back to timing the CPU-side record+submit call —
+// clearly labeled PROXY in every log line because it excludes async GPU execution.
+
+/// Outstanding query-set resolves kept in flight before a staging buffer may be reused.
+const STATS_RING: usize = 8;
+/// Query-set slot count (we use [0]=pass begin, [1]=pass end; slack keeps validation happy).
+const STATS_SET_SLOTS: u32 = 4;
+/// Journal interval for `[stats]` lines.
+const STATS_WINDOW_SECS: f64 = 5.0;
+
+/// True when GPU telemetry was requested via the environment.
+fn stats_enabled() -> bool {
+    std::env::var_os("BLACKWALL_GPU_STATS").is_some_and(|v| v != "0")
+}
+
+/// Atomic accumulator fed from map_async callbacks (which run on this thread, inside ctx.tick()).
+#[derive(Default)]
+struct StatsAccum {
+    gpu_ns_sum: AtomicU64,
+    resolved_frames: AtomicU64,
+}
+
+struct StatsSlot {
+    buf: wgpu::Buffer,
+    pending: AtomicBool,
+}
+
+/// Timestamp-query state for one output's render loop (None => CPU proxy fallback).
+struct TsState {
+    sets: [wgpu::QuerySet; 2],
+    next_set: usize,
+    /// True when `sets[1 - next_set]` holds an unresolved frame awaiting its resolve.
+    prev_pending: bool,
+    ring: Vec<Arc<StatsSlot>>,
+    period_ns: f32,
+    accum: Arc<StatsAccum>,
+    dropped: AtomicU64,
+}
+
+impl TsState {
+    /// Resolve the previous frame's query set into a free staging slot. Best effort: if every
+    /// ring slot is still awaiting its callback (GPU far behind), this frame's stats are dropped
+    /// rather than stalling the pipeline.
+    fn resolve_prev(&mut self, ctx: &GpuContext) {
+        let slot = match self.ring.iter().find(|s| !s.pending.load(Ordering::Acquire)) {
+            Some(s) => Arc::clone(s),
+            None => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        slot.pending.store(true, Ordering::Release);
+
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stats-resolve") });
+        enc.resolve_query_set(&self.sets[1 - self.next_set], 0..2, &slot.buf, 0);
+        ctx.queue.submit(Some(enc.finish()));
+
+        let accum = Arc::clone(&self.accum);
+        let period = self.period_ns as f64;
+        let slot_cb = Arc::clone(&slot);
+        slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if res.is_err() {
+                slot_cb.pending.store(false, Ordering::Release);
+                return;
+            }
+            // Mapping is guaranteed valid inside the callback (read mode, resolved above).
+            // The view must be dropped before unmap() — the match scope handles that.
+            if let Ok(m) = slot_cb.buf.slice(..).get_mapped_range() {
+                if m.len() >= 16 {
+                    let begin = u64::from_le_bytes(m[0..8].try_into().unwrap());
+                    let end = u64::from_le_bytes(m[8..16].try_into().unwrap());
+                    accum.resolved_frames.fetch_add(1, Ordering::Relaxed);
+                    if end >= begin {
+                        // Timestamps may occasionally wrap; skip those deltas instead of going negative.
+                        accum.gpu_ns_sum.fetch_add(((end - begin) as f64 * period) as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+            slot_cb.buf.unmap();
+            slot_cb.pending.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// Per-output frame telemetry owned by one `run()` invocation.
+struct GpuTelemetry {
+    output: String,
+    ts: Option<TsState>,
+    window_start: Instant,
+    frames_drawn: u64,
+    cpu_ns_sum: u64,
+}
+
+impl GpuTelemetry {
+    /// Build telemetry for one output; None when BLACKWALL_GPU_STATS is unset (the normal case).
+    fn new(ctx: &GpuContext, output: String) -> Option<Self> {
+        if !stats_enabled() {
+            return None;
+        }
+        let has_feature = ctx.adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // Staging buffers carry QUERY_RESOLVE + MAP_READ together; that combination is only
+        // permitted when the device was created with MAPPABLE_PRIMARY_BUFFERS (requested by
+        // GpuContext::new under the same env var). Require it here or fall back to the proxy.
+        let mappable = ctx.adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let period = ctx.queue.get_timestamp_period();
+        if !has_feature || !mappable || period <= 0.0 {
+            crate::logln!(
+                "[stats] {output}: timestamp queries unavailable (timestamp_query={has_feature} \
+                 mappable_primary_buffers={mappable} period={period}) — falling back to CPU submit-time proxy; \
+                 cpu= values are NOT GPU time"
+            );
+            return Some(Self { output, ts: None, window_start: Instant::now(), frames_drawn: 0, cpu_ns_sum: 0 });
+        }
+
+        let mk = |label: &str| {
+            ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some(label),
+                ty: wgpu::QueryType::Timestamp,
+                count: STATS_SET_SLOTS,
+            })
+        };
+        let mut ring = Vec::with_capacity(STATS_RING);
+        for _ in 0..STATS_RING {
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stats-staging"),
+                size: 16,
+                // wgpu validation: mappable (MAP_READ) buffers must carry a copy-direction flag;
+                // resolve destinations require QUERY_RESOLVE.
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ring.push(Arc::new(StatsSlot { buf, pending: AtomicBool::new(false) }));
+        }
+        crate::logln!("[stats] {output}: timestamp-query telemetry active (period={period} ns/tick)");
+        Some(Self {
+            output,
+            ts: Some(TsState {
+                sets: [mk("stats-ts-a"), mk("stats-ts-b")],
+                next_set: 0,
+                prev_pending: false,
+                ring,
+                period_ns: period,
+                accum: Arc::new(StatsAccum::default()),
+                dropped: AtomicU64::new(0),
+            }),
+            window_start: Instant::now(),
+            frames_drawn: 0,
+            cpu_ns_sum: 0,
+        })
+    }
+
+    /// Called right before rendering a frame that will actually be presented: resolves the
+    /// previous frame's queries (one-frame lag) and returns this frame's timestamp tuple for
+    /// [`renderer::render_to_view_timed`]. None in proxy mode.
+    fn pre_frame(&mut self, ctx: &GpuContext) -> Option<(wgpu::QuerySet, u32, u32)> {
+        let ts = self.ts.as_mut()?;
+        if ts.prev_pending {
+            ts.resolve_prev(ctx);
+            ts.prev_pending = false;
+        }
+        let set = ts.sets[ts.next_set].clone();
+        ts.next_set ^= 1;
+        ts.prev_pending = true;
+        Some((set, 0, 1))
+    }
+
+    /// Journal a `[stats]` line once a full window elapsed with at least one frame drawn.
+    /// Must be called AFTER ctx.tick() so pending map_async callbacks have fed the accumulators.
+    fn maybe_journal(&mut self) {
+        let elapsed = self.window_start.elapsed().as_secs_f64();
+        if elapsed < STATS_WINDOW_SECS || self.frames_drawn == 0 {
+            return;
+        }
+        let frames = std::mem::take(&mut self.frames_drawn);
+        let cpu_avg_ms = self.cpu_ns_sum as f64 / 1e6 / frames as f64;
+        self.cpu_ns_sum = 0;
+        self.window_start = Instant::now();
+        let fps = frames as f64 / elapsed;
+
+        match self.ts.as_mut() {
+            None => crate::logln!(
+                "[stats] {} cpu={:.2}ms fps={:.1} (PROXY: timestamp queries unsupported — cpu= is CPU \
+                 submit time, excludes async GPU execution)",
+                self.output, cpu_avg_ms, fps
+            ),
+            Some(ts) => {
+                let ns = ts.accum.gpu_ns_sum.swap(0, Ordering::Relaxed);
+                let resolved = ts.accum.resolved_frames.swap(0, Ordering::Relaxed);
+                let dropped = ts.dropped.swap(0, Ordering::Relaxed);
+                if resolved == 0 {
+                    crate::logln!("[stats] {} no resolved frames this window (fps={:.1})", self.output, fps);
+                    return;
+                }
+                let gpu_ms = ns as f64 / 1e6 / resolved as f64;
+                // nvidia-smi-style duty cycle: share of wall time spent rendering this output.
+                let duty = gpu_ms * fps / 10.0;
+                crate::logln!(
+                    "[stats] {} gpu={gpu_ms:.2}ms duty=~{duty:.1}% fps={fps:.1} res={resolved}/{frames}{}",
+                    self.output,
+                    if dropped > 0 { format!(" dropped={dropped}") } else { String::new() },
+                );
+            }
+        }
+    }
 }
 
 /// Decode + upload an image wallpaper and build its pipeline/bind group.
@@ -753,6 +976,9 @@ pub fn run(
     let (mut w, mut h) = sink.size();
     surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
 
+    // Telemetry prefix: prefer the requested output name (DP-3, HDMI-A-1, ...) for readable logs.
+    let mut tel = GpuTelemetry::new(ctx, cfg.output.clone().unwrap_or_else(|| sink.describe()));
+
     let start = Instant::now();
     let mut next_frame = start;
     crate::logln!(
@@ -761,6 +987,17 @@ pub fn run(
         if frame_budget == Duration::ZERO { "vsync".to_string() } else { format!("{}fps cap", cfg.fps) },
         sink.describe()
     );
+    // Diagnostics when telemetry is on: what the compositor actually negotiated + can do.
+    if stats_enabled() {
+        crate::logln!(
+            "[stats] {} present_mode={:?} supported_modes={:?} pacing={} adapter={}",
+            cfg.output.clone().unwrap_or_else(|| "?".into()),
+            present_mode,
+            caps.present_modes,
+            if frame_budget == Duration::ZERO { "vsync-only (fps=0)".to_string() } else { format!("{} fps cap over vsync", cfg.fps) },
+            ctx.adapter.get_info().name,
+        );
+    }
 
     loop {
         // 1) Wayland bookkeeping (resizes, acks). Cheap; no allocation.
@@ -868,11 +1105,23 @@ pub fn run(
 
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                renderer::render_to_view(
+                let t_submit = Instant::now();
+                // When telemetry enabled, capture timestamp-query slots for this frame. The query set is
+                // cloned into render_to_view_timed which writes begin/end timestamps via the pass descriptor;
+                // previous frame's queries get resolved asynchronously on next call (one-frame lag).
+                let ts_args = tel.as_mut().and_then(|t| t.pre_frame(ctx));
+
+                renderer::render_to_view_timed(
                     ctx, pipeline, bind_group,
                     &frame.texture.create_view(&Default::default()),
+                    ts_args,
                 );
                 ctx.queue.present(frame);
+
+                if let Some(t) = tel.as_mut() {
+                    t.frames_drawn += 1;
+                    t.cpu_ns_sum += t_submit.elapsed().as_nanos() as u64;
+                }
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 std::thread::sleep(Duration::from_millis(4));
@@ -886,6 +1135,11 @@ pub fn run(
         }
 
         ctx.tick();
+
+        // Telemetry journal: emit [stats] once per ~5s window (no-op when telemetry disabled).
+        if let Some(t) = tel.as_mut() {
+            t.maybe_journal();
+        }
     }
 
     Ok(())

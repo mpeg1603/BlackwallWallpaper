@@ -49,6 +49,9 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
     let ubo = SharedUniformBuffer::new(&ctx);
 
     let pipeline: wgpu::RenderPipeline;
+    // Declared before bind_group so the baked resources outlive it (drop order is
+    // reverse declaration order); harmless either way — wgpu tracks usage.
+    let _effect_res: Option<crate::engine::EffectRes>;
     let bind_group: wgpu::BindGroup;
     let effect_ref: Option<&effects::Effect>;
     let img_ref: Option<crate::images::GpuImage>;
@@ -56,9 +59,11 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
     match &job.target {
         ExportTarget::Effect(id) => {
             let effect = effects::get(id).ok_or_else(|| EngineError(format!("unknown effect '{id}'")))?;
-            let (p, layout) = crate::engine::build_pipeline(&ctx, effect.id, effect.wgsl, format)?;
+            let (p, layout, res) = crate::engine::build_effect_pipeline(&ctx, effect, format)?;
             pipeline = p;
-            bind_group = ubo.create_bind_group(&ctx, "export-bg", &layout);
+            bind_group =
+                crate::engine::create_effect_bind_group(&ctx, &ubo, "export-bg", &layout, res.as_ref());
+            _effect_res = res;
             effect_ref = Some(effect);
             img_ref = None;
         }
@@ -79,6 +84,7 @@ pub fn run(job: &ExportJob<'_>) -> Result<Vec<PathBuf>, EngineError> {
             });
             effect_ref = None;
             img_ref = Some(img);
+            _effect_res = None;
         }
     }
 

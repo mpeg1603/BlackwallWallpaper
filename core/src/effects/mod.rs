@@ -132,3 +132,15 @@ pub fn all() -> &'static [Effect] {
 pub fn get(id: &str) -> Option<&'static Effect> {
     all().iter().find(|e| e.id.eq_ignore_ascii_case(id))
 }
+
+/// Builder for an effect's baked companion GPU resources (see
+/// [`crate::engine::EffectRes`]). Effects absent from this list are pure
+/// fragment shaders and need no extra resources. Called once per pipeline build,
+/// never on the render hot path.
+pub fn res_builder(id: &str) -> Option<crate::engine::ResBuilder> {
+    match id {
+        "retrowave" => Some(retrowave::build_gpu_res),
+        "datamosh" => Some(datamosh::build_gpu_res),
+        _ => None,
+    }
+}

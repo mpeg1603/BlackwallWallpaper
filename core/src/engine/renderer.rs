@@ -51,6 +51,22 @@ pub fn render_to_view(
     bind_group: &wgpu::BindGroup,
     view: &wgpu::TextureView,
 ) {
+    render_to_view_timed(ctx, pipeline, bind_group, view, None)
+}
+
+/// Variant of [`render_to_view`] that records GPU timestamp queries. The caller
+/// supplies a pair of query indices (begin/end) written by the render pass; they
+/// must belong to a `QueryType::Timestamp` query set created with
+/// `wgpu::Features::TIMESTAMP_QUERY`. Passing `None` is identical to
+/// [`render_to_view`]. Diagnostic-only: never use on hot paths without telemetry.
+#[allow(dead_code)] // referenced only from the wayland sink when BLACKWALL_GPU_STATS=1
+pub fn render_to_view_timed(
+    ctx: &GpuContext,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+    view: &wgpu::TextureView,
+    timestamps: Option<(wgpu::QuerySet, u32, u32)>,
+) {
     let mut encoder = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -67,7 +83,11 @@ pub fn render_to_view(
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timestamps.as_ref().map(|(set, b, e)| wgpu::RenderPassTimestampWrites {
+                query_set: set,
+                beginning_of_pass_write_index: Some(*b),
+                end_of_pass_write_index: Some(*e),
+            }),
             occlusion_query_set: None,
             multiview_mask: None,
         });

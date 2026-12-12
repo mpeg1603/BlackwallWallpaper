@@ -672,14 +672,17 @@ fn cmd_bench(args: &mut dyn Iterator<Item = String>) {
         let mut uniforms = blackwall_core::engine::Uniforms::default();
         blackwall_core::effects::seed_params(effect, &mut uniforms);
 
-        let (pipeline, layout) = match blackwall_core::engine::build_pipeline(&ctx, effect.id, effect.wgsl, format) {
+        let (pipeline, layout, res) = match blackwall_core::engine::build_effect_pipeline(&ctx, effect, format) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{:<14} FAILED: {e}", effect.id);
                 continue;
             }
         };
-        let bind_group = ubo.create_bind_group(&ctx, "bench-bg", &layout);
+        let bind_group = blackwall_core::engine::create_effect_bind_group(
+            &ctx, &ubo, "bench-bg", &layout, res.as_ref(),
+        );
+        let _bench_res = res; // kept alive for the whole benchmark; dropped after bind_group (reverse decl order)
 
         let ms = blackwall_core::engine::bench_pipeline(
             &ctx, &ubo, &pipeline, &bind_group, width, height, frames.max(1), &mut uniforms,

@@ -86,9 +86,19 @@ impl GpuContext {
             ..wgpu::Limits::downlevel_defaults()
         };
 
+        // Opt-in GPU telemetry (BLACKWALL_GPU_STATS): request timestamp-query support so the
+        // wayland sink can resolve per-frame GPU times, plus mappable-primary-buffers so query
+        // results can be read back from a buffer that also carries QUERY_RESOLVE usage. Without
+        // the env var this stays empty — identical device creation to before, zero behavior change.
+        let mut required_features = wgpu::Features::empty();
+        if std::env::var_os("BLACKWALL_GPU_STATS").is_some_and(|v| v != "0") {
+            required_features |= adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        }
+
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("blackwall-device"),
+                required_features,
                 required_limits,
                 ..Default::default()
             },
@@ -347,6 +357,201 @@ pub fn build_image_pipeline(
     });
 
     Ok((pipeline, bind_layout))
+}
+
+// ------------------------- effects with baked companion resources -------------------------
+// Some effects are too expensive to evaluate fully analytically per fragment (e.g.
+// retrowave's multi-octave heightfield marched ~100x per pixel). Those bake static parts of
+// their math into GPU textures ONCE at pipeline-build time and sample them per frame. The
+// effect supplies a builder function (registered in effects::res_builder); the engine wires
+// its resources into group(0) at fixed bindings so every render path (live, export, bench)
+// gets identical treatment:
+//
+//   binding 0 : shared Uniforms buffer            (always)
+//   binding 1 : texture_2d<f32> "primary"         (only with EffectRes)
+//   binding 2 : texture_2d<f32> "secondary"       (only with EffectRes)
+//   binding 3 : filtering sampler                 (only with EffectRes)
+//   binding 4 : small uniform buffer (effect-defined constants, e.g. bake mapping)
+
+/// GPU-side companion resources for one effect instance, bound at group(0)
+/// bindings 1..=4 (see the diagram above). All textures are D2 float-filterable;
+/// the aux buffer is a plain uniform block whose layout is defined by the effect.
+pub struct EffectRes {
+    /// Bound at binding 1 — sampled with `binder.sampler` (e.g. bilinear field fetches).
+    pub tex_primary_view: wgpu::TextureView,
+    /// Bound at binding 2 — addressed exactly via textureLoad (no sampler involved).
+    pub tex_secondary_view: wgpu::TextureView,
+    /// Bound at binding 3 — filtering sampler for the primary texture.
+    pub sampler: wgpu::Sampler,
+    /// Bound at binding 4 — effect-defined constant block (bake mapping etc.).
+    pub aux_buffer: wgpu::Buffer,
+}
+
+/// Builder signature for [`EffectRes`]-producing effects; see [`crate::effects::res_builder`].
+pub type ResBuilder = fn(&GpuContext) -> Result<EffectRes, EngineError>;
+
+/// Bind-group layout entries appended after the shared uniforms entry when an
+/// effect has companion resources (bindings 1..=4 in order). Textures are
+/// declared NON-filterable on purpose: float32 linear filtering is not
+/// guaranteed across adapters (this machine's driver reports it unsupported),
+/// so effects sample via explicit textureLoad and stay bit-deterministic.
+fn effect_res_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+    ]
+}
+
+/// Build a render pipeline for `effect`, baking any companion GPU resources the
+/// effect declares (see [`EffectRes`]) up front. Effects without a registered
+/// builder get exactly the uniform-only layout/pipeline [`build_pipeline`] makes.
+pub fn build_effect_pipeline(
+    ctx: &GpuContext,
+    effect: &crate::effects::Effect,
+    format: wgpu::TextureFormat,
+) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout, Option<EffectRes>), EngineError> {
+    let res = match crate::effects::res_builder(effect.id) {
+        Some(builder) => Some(builder(ctx)?),
+        None => None,
+    };
+
+    let vs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fullscreen-triangle-vs"),
+        source: wgpu::ShaderSource::Wgsl(VS_WGSL.into()),
+    });
+    let fs = create_fs_module(ctx, effect.id, effect.wgsl)?;
+
+    let mut entries = vec![wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: Some(UNIFORMS_SIZE),
+        },
+        count: None,
+    }];
+    if res.is_some() {
+        entries.extend_from_slice(&effect_res_layout_entries());
+    }
+
+    let bind_layout = ctx
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(&format!("{}-bgl", effect.id)),
+            entries: &entries,
+        });
+
+    let pipeline_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{}-layout", effect.id)),
+        bind_group_layouts: &[Some(&bind_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(effect.id),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vs,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fs,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    Ok((pipeline, bind_layout, res))
+}
+
+/// Create the group(0) bind group for a pipeline from [`build_effect_pipeline`],
+/// wiring in the effect's companion resources (if any) at bindings 1..=4.
+pub fn create_effect_bind_group(
+    ctx: &GpuContext,
+    ubo: &renderer::SharedUniformBuffer,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    res: Option<&EffectRes>,
+) -> wgpu::BindGroup {
+    match res {
+        None => ubo.create_bind_group(ctx, label, layout),
+        Some(r) => ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&r.tex_primary_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&r.tex_secondary_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&r.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: r.aux_buffer.as_entire_binding(),
+                },
+            ],
+        }),
+    }
 }
 
 pub use renderer::{bench_pipeline, OffscreenRenderer, SharedUniformBuffer};

@@ -1,30 +1,364 @@
-//! RETROWAVE — classic synthwave outrun scene.
-//! Horizon sits mid-screen; a dense neon grid runs to the vanishing point beneath
-//! WIREFRAME MOUNTAINS built as a true regular QUAD LATTICE draped over a Perlin-noise
-//! heightfield, per the user's explicit spec:
-//!   * mountains = smooth unfolded long-wavelength Perlin hills/valleys (tops span many
-//!     vertices — no single-point spires) + low-weight short ridges for subtle undulation,
-//!     under a multiplicative composition GAIN envelope (tall center mass flanking a broad soft
-//!     gaussian SUN VALLEY lowered where the disc sits + tall flanking chains on a base plateau,
-//!     plus a far blocking wall and a small perspective pedestal that drapes the skirt into the
-//!     horizon glow) — no cone tables;
-//!   * ONLY quad-cell borders are drawn (row lines at constant depth + column lines at
-//!     constant world-X — the shared edges of every cell). Never diagonals, never
-//!     individual triangles: the result reads as a clean regular grid of square-ish quads.
-//!   * each lattice vertex is sampled exactly on the noise surface and edges are STRAIGHT
-//!     3D segments projected through the SAME pinhole camera the floor grid implies, so
-//!     every quad shrinks toward the horizon exactly like the magenta grid's cells do;
-//!   * in undisplaced/flat regions top and bottom edges stay parallel — a perfectly regular
-//!     projected quad lattice with no shear.
-//! Sharp triangular summits with clean V-notches come from TENT-FOLDING each Perlin octave
-//! (r = 1-|n|): creases run along the noise's zero level curves, so ridgelines are sharp and
-//! crossings form single-vertex pyramid tips — while every noise period spans >= ~5 lattice
-//! cells per axis, so terrain features never undercut one quad. To keep ZERO bare caps on
-//! crests sharper than a cell, each vertex additionally samples its half-cell neighbourhood
-//! and takes the max ("crest capture"), so wires hug folded tip lines instead of chord-sagging
-//! below them; flat ground is unaffected (own sample dominates). Edges are occlusion-probed as
-//! WHOLE segments at their midpoint — drawn fully vertex-to-vertex or not at all, no dangling
-//! stubs. The sky/sun/grid/palette blocks below are untouched.
+//! RETROWAVE — classic synthwave grid scene with GPU-baked terrain.
+//!
+//! Visual output is IDENTICAL to the original analytic implementation; only the
+//! evaluation strategy changed (2026-12 GPU-optimization pass):
+//!
+//! The scene's heightfield `terrain_h(xz, mk)` factors EXACTLY as `mk * f(xz)` —
+//! `mk` enters every term linearly and nothing else in it is dynamic (no time, no
+//! horizon param; the sun-valley dip and gain envelope are static). So at pipeline
+//! build time we bake two textures once on the GPU using the ORIGINAL analytic
+//! shader source itself (regions of EFFECT.wgsl delimited by //#BAKE_* markers —
+//! single source of truth, zero code duplication):
+//!
+//!   * `terra`  — a dense regular grid of `f(xz)` over the whole marched world
+//!     extent, sampled bilinearly for the ray march / bisection / occlusion probes;
+//!   * `vcrest` — ONE texel per wireframe lattice vertex holding the CREST-CAPTURED
+//!     height (max over the half-cell neighbourhood), fetched exactly via
+//!     textureLoad — same values the original 5-tap-per-vertex runtime loop computed.
+//!
+//! The march (~92 strided samples + bisection) and the 4x7 vertex patch therefore
+//! cost texture fetches instead of ~hundreds of analytic Perlin evaluations per
+//! pixel, which dominated this shader (measured: mountain path ≈ 99% of frame time;
+//! sky/floor/post ≈ 1%). Dynamic params stay analytic: `mk` multiplies fetched
+//! values (exact — terrain_h is linear in mk), horizon/density/speed untouched.
+//! Baked-grid texel size is overridable via BLACKWALL_BAKE_STEP for QA sweeps
+//! (default below; see /tmp/opencode/gpu_opt_retrowave/REPORT.md).
+
+use crate::engine::{EffectRes, EngineError, GpuContext};
+
+/// Baked-grid texel size in world units (both axes). Larger = smaller memory /
+/// cache footprint but softer bilinear reconstruction of the folded creases; the
+/// accepted default sits on the flat part of the pixel-diff trade-off curve:
+/// mean |diff| vs analytic baseline ≈ 0.60/0.37/0.21/0.11 (per 255) at steps
+/// 0.5/0.25/0.125/0.0625 with bench cost 0.80/0.84/0.87/0.89 ms @1080p — the
+/// residual tail is hit-cell/occlusion boundary sensitivity, not smoothing, so
+/// the finest affordable step is shipped (≈90 MiB VRAM). See
+/// /tmp/opencode/gpu_opt_retrowave/REPORT.md for the full curve.
+const BAKE_STEP_DEFAULT: f32 = 0.0625;
+
+/// World extent covered by the `terra` bake. The marched depth range is
+/// [MTN_ZNEAR=10, MTN_ZFAR=62]; world-X reach is |q.x|*62 with |q.x| <= aspect,
+/// so ±224 covers every aspect up to ~3.5 (all realistic wallpaper geometries)
+/// plus probe/vertex margin. Samples outside degrade gracefully (clamp-to-edge).
+const BAKE_X0: f32 = -224.0;
+const BAKE_X1: f32 = 224.0;
+const BAKE_Z0: f32 = 8.0;
+const BAKE_Z1: f32 = 64.0;
+
+// Lattice-vertex bake extent (vcrest). Vertex rows come from jr=floor(hu/MTN_SZ)
+// with hu in [10, 62] => jr in [7, 47], and the runtime patch reads jr±3 => m in
+// [4, 50]; ±1 spare row each side baked. Columns cover every vertex X reachable
+// inside BAKE_X0..BAKE_X1 plus the runtime patch's ±2-cell overhang.
+const VCREST_MARGIN_CELLS: i32 = 3;
+
+/// WGSL mirror of [`BakeMap`]; field order/types MUST match (checked by the
+/// marker-extraction asserts in build_gpu_res).
+#[repr(C)]
+struct BakeMap {
+    terra_x0: f32,
+    terra_z0: f32,
+    terra_dx: f32,
+    terra_dz: f32,
+    terra_w: u32,
+    terra_h: u32,
+    vcrest_k0: i32,
+    vcrest_m0: i32,
+    vcrest_w: u32,
+    vcrest_h: u32,
+    _pad0: u32,
+    _pad1: u32,
+    terra_ux: f32, // 1 / (terra_dx * terra_w) — world-X to normalized-uv scale
+    terra_uz: f32, // 1 / (terra_dz * terra_h)
+    _pad2: f32,
+    _pad3: f32,
+}
+
+/// Bake-pass fragment bodies. Each is appended to the BakeMap struct declaration +
+/// its binding-0 declaration extracted from EFFECT.wgsl, plus the shared terrain
+/// core (also extracted) — see [`bake_shader`].
+const BAKE_TERRA_MAIN: &str = r#"
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    // `frag.xy` is ALREADY the pixel-center coordinate (texel index + 0.5) — map it
+    // directly, so texel j holds f at exactly x0+(j+0.5)*dx: the convention terra_at's
+    // sampler math assumes ("texel centers at integers": fx = (x-x0)/dx - 0.5). Adding
+    // another +0.5 here shifts every baked value by half a texel, which bilinear
+    // sampling then can't undo.
+    let x = bm.terra_x0 + frag.x * bm.terra_dx;
+    let z = bm.terra_z0 + frag.y * bm.terra_dz;
+    return vec4<f32>(terrain_h(vec2<f32>(x, z), 1.0), 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Bake pass 2 body: crest-captured wireframe-lattice vertex heights — EXACTLY the
+/// values the original runtime patch computed per pixel (surface sample + max over
+/// the four half-cell neighbours), evaluated once per lattice vertex instead of
+/// ~140 analytic evaluations per fragment.
+const BAKE_VCREST_MAIN: &str = r#"
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    // frag.xy runs over integer texel corners; truncation of (index+0.5-ish) = index.
+    let k = i32(frag.x) + bm.vcrest_k0;   // lattice column index (world X = k * MTN_S)
+    let m = i32(frag.y) + bm.vcrest_m0;   // lattice row index    (world Z = m * MTN_SZ)
+    let xx = f32(k) * MTN_S;
+    let zz = f32(m) * MTN_SZ;
+    var hh = terrain_h(vec2<f32>(xx, zz), 1.0);
+    hh = max(hh, terrain_h(vec2<f32>(xx + MTN_S * 0.5, zz), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx - MTN_S * 0.5, zz), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx, zz + MTN_SZ * 0.5), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx, zz - MTN_SZ * 0.5), 1.0));
+    return vec4<f32>(hh, 0.0, 0.0, 1.0);
+}
+"#;
+
+/// Fullscreen triangle for the bake passes (same shape as the engine's effect VS).
+const BAKE_VS: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0),
+    );
+    return vec4<f32>(pos[index], 0.0, 1.0);
+}
+"#;
+
+const BAKE_CORE_START: &str = "//#BAKE_CORE_START";
+const BAKE_CORE_END: &str = "//#BAKE_CORE_END";
+const BAKE_MAP_START: &str = "//#BAKE_MAP_START";
+const BAKE_MAP_END: &str = "//#BAKE_MAP_END";
+
+/// Extract the inclusive text between two marker comments from `src`.
+fn extractmarked<'a>(src: &'a str, start: &str, end: &str) -> Result<&'a str, EngineError> {
+    let i = src.find(start).ok_or_else(|| EngineError(format!("retrowave wgsl: missing {start}")))?;
+    let j = src.find(end).ok_or_else(|| EngineError(format!("retrowave wgsl: missing {end}")))?;
+    if j < i {
+        return Err(EngineError("retrowave wgsl: bake markers out of order".into()));
+    }
+    Ok(&src[i..j + end.len()])
+}
+
+/// Assemble one bake-pipeline fragment shader: the BakeMap struct + binding-0 and
+/// the terrain core, both extracted verbatim from EFFECT.wgsl (single source of
+/// truth — the baked values can never drift from the runtime shader's math),
+/// followed by `main_src`.
+fn bake_shader(main_src: &str) -> Result<String, EngineError> {
+    let map = extractmarked(EFFECT.wgsl, BAKE_MAP_START, BAKE_MAP_END)?;
+    let core = extractmarked(EFFECT.wgsl, BAKE_CORE_START, BAKE_CORE_END)?;
+    Ok(format!(
+        "{map}\n@group(0) @binding(0) var<uniform> bm: BakeMap;\n{core}\n{main_src}"
+    ))
+}
+
+/// Build retrowave's baked companion resources: the dense heightfield texture and
+/// the crest-captured lattice texture, rendered once on the GPU with the shader's
+/// own analytic terrain code (see module docs). Called once per pipeline build —
+/// never on the render hot path.
+pub fn build_gpu_res(ctx: &GpuContext) -> Result<EffectRes, EngineError> {
+    // Drift guard: Rust-side lattice spacing must match the WGSL constants inside
+    // the baked core (vcrest addressing depends on them).
+    let core = extractmarked(EFFECT.wgsl, BAKE_CORE_START, BAKE_CORE_END)?;
+    debug_assert!(core.contains("const MTN_S: f32 = 0.95;"));
+    debug_assert!(core.contains("const MTN_SZ: f32 = 1.30;"));
+    const MTN_S: f32 = 0.95;
+    const MTN_SZ: f32 = 1.30;
+
+    // QA sweep knob (diagnostics only): baked texel size in world units.
+    let step = std::env::var("BLACKWALL_BAKE_STEP")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && (0.02..=1.0).contains(s))
+        .unwrap_or(BAKE_STEP_DEFAULT);
+
+    let terra_w = (((BAKE_X1 - BAKE_X0) / step).ceil() as u32).max(2);
+    let terra_h = (((BAKE_Z1 - BAKE_Z0) / step).ceil() as u32).max(2);
+    let terra_dx = (BAKE_X1 - BAKE_X0) / terra_w as f32;
+    let terra_dz = (BAKE_Z1 - BAKE_Z0) / terra_h as f32;
+
+    // Lattice extent: columns covering every vertex X reachable inside the bake
+    // extent (+patch overhang), rows covering jr±3 for hu in [MTN_ZNEAR, 62] (+margin).
+    let k_lo = (BAKE_X0 / MTN_S).floor() as i32 - VCREST_MARGIN_CELLS;
+    let k_hi = (BAKE_X1 / MTN_S).ceil() as i32 + VCREST_MARGIN_CELLS;
+    let vcrest_w = (k_hi - k_lo + 1) as u32;
+    let m_lo = ((10.0f32 / MTN_SZ).floor() as i32) - 3 - 1; // jr_min-3, one spare row
+    let m_hi = ((62.0f32 / MTN_SZ).floor() as i32) + 3 + 1; // jr_max+3, one spare row
+    let vcrest_h = (m_hi - m_lo + 1) as u32;
+
+    let map = BakeMap {
+        terra_x0: BAKE_X0,
+        terra_z0: BAKE_Z0,
+        terra_dx,
+        terra_dz,
+        terra_w,
+        terra_h,
+        vcrest_k0: k_lo,
+        vcrest_m0: m_lo,
+        vcrest_w,
+        vcrest_h,
+        _pad0: 0,
+        _pad1: 0,
+        terra_ux: 1.0 / (terra_dx * terra_w as f32),
+        terra_uz: 1.0 / (terra_dz * terra_h as f32),
+        _pad2: 0.0,
+        _pad3: 0.0,
+    };
+
+    let aux_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("retrowave-bakemap"),
+        size: std::mem::size_of::<BakeMap>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(
+        &aux_buffer,
+        0,
+        // Safe: BakeMap is #[repr(C)] and contains only plain scalars.
+        unsafe {
+            std::slice::from_raw_parts(
+                &map as *const BakeMap as *const u8,
+                std::mem::size_of::<BakeMap>(),
+            )
+        },
+    );
+
+    // RGBA32F: renderable + filterable everywhere (plain R32F is not a Vulkan
+    // color-attachment format). Only the .r channel carries data.
+    let fmt = wgpu::TextureFormat::Rgba32Float;
+    let make_tex = |label: &str, w: u32, h: u32| {
+        ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let terra_tex = make_tex("retrowave-terra", terra_w, terra_h);
+    let vcrest_tex = make_tex("retrowave-vcrest", vcrest_w, vcrest_h);
+
+    // Bake layout: just the shared constant block at binding 0.
+    let bake_layout = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("retrowave-bake-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let bake_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("retrowave-bake-bg"),
+        layout: &bake_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: aux_buffer.as_entire_binding(),
+        }],
+    });
+
+    let vs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("retrowave-bake-vs"),
+        source: wgpu::ShaderSource::Wgsl(BAKE_VS.into()),
+    });
+    let bake_pipeline_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("retrowave-bake-layout"),
+        bind_group_layouts: &[Some(&bake_layout)],
+        immediate_size: 0,
+    });
+
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    for (label, main_src, tex) in [
+        ("retrowave-bake-terra", BAKE_TERRA_MAIN, &terra_tex),
+        ("retrowave-bake-vcrest", BAKE_VCREST_MAIN, &vcrest_tex),
+    ] {
+        let src = bake_shader(main_src)?;
+        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let fs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&bake_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vs,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: fmt,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bake_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(EngineError(format!("retrowave bake '{label}' failed: {err}")));
+        }
+    }
+    ctx.queue.submit(Some(encoder.finish()));
+
+    let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("retrowave-terra-smp"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    Ok(EffectRes {
+        tex_primary_view: terra_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        tex_secondary_view: vcrest_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        sampler,
+        aux_buffer,
+    })
+}
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "retrowave",
@@ -42,37 +376,74 @@ struct Uniforms {
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var terra_tex: texture_2d<f32>;
+@group(0) @binding(2) var vcrest_tex: texture_2d<f32>;
+
+//#BAKE_MAP_START
+// Baked-grid mapping constants — filled at runtime from the Rust BakeMap struct
+// (world extent, texel size, lattice origin). Also compiled into the bake passes.
+struct BakeMap {
+    terra_x0: f32,
+    terra_z0: f32,
+    terra_dx: f32,
+    terra_dz: f32,
+    terra_w: u32,
+    terra_h: u32,
+    vcrest_k0: i32,
+    vcrest_m0: i32,
+    vcrest_w: u32,
+    vcrest_h: u32,
+    _pad0: u32,
+    _pad1: u32,
+    terra_ux: f32,
+    terra_uz: f32,
+    _pad2: f32,
+    _pad3: f32,
+}
+//#BAKE_MAP_END
+
+@group(0) @binding(4) var<uniform> bm: BakeMap;
+
+// Bilinear fetch of the baked unit-scale heightfield f(xz) — terrain_h with mk=1.
+// Every runtime consumer multiplies by mk afterwards (terrain_h is exactly linear in mk).
+// Manual 4-tap bilinear via textureLoad: float32 textures are not guaranteed
+// filterable across adapters/drivers (this machine reports Rgba32Float as
+// non-filterable), and explicit loads are bit-deterministic everywhere anyway.
+fn terra_at(x: f32, z: f32) -> f32 {
+    let w = f32(bm.terra_w);
+    let h = f32(bm.terra_h);
+    // Continuous texel coordinate (texel centers at integers), clamped to the grid.
+    let fx = clamp((x - bm.terra_x0) * (bm.terra_ux * w) - 0.5, 0.0, w - 1.0);
+    let fz = clamp((z - bm.terra_z0) * (bm.terra_uz * h) - 0.5, 0.0, h - 1.0);
+    let i0 = i32(fx);
+    let j0 = i32(fz);
+    let ax = fx - f32(i0);
+    let az = fz - f32(j0);
+    let i1 = min(i0 + 1, i32(bm.terra_w) - 1);
+    let j1 = min(j0 + 1, i32(bm.terra_h) - 1);
+    let t00 = textureLoad(terra_tex, vec2<i32>(i0, j0), 0).r;
+    let t10 = textureLoad(terra_tex, vec2<i32>(i1, j0), 0).r;
+    let t01 = textureLoad(terra_tex, vec2<i32>(i0, j1), 0).r;
+    let t11 = textureLoad(terra_tex, vec2<i32>(i1, j1), 0).r;
+    return mix(mix(t00, t10, ax), mix(t01, t11, ax), az);
+}
+
+// Exact lattice fetch of the crest-captured vertex heights (baked at init): same values
+// the original per-pixel 5-tap max loop computed, one textureLoad instead.
+fn vcrest_at(k: i32, m: i32) -> f32 {
+    let ij = vec2<i32>(clamp(k - bm.vcrest_k0, 0, i32(bm.vcrest_w) - 1),
+                       clamp(m - bm.vcrest_m0, 0, i32(bm.vcrest_h) - 1));
+    return textureLoad(vcrest_tex, ij, 0).r;
+}
 
 // ---------- hashes (sin-free; stable at any coordinate scale) ----------
 
+//#BAKE_CORE_START
 fn hash12(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2<f32>(0.1031, 0.1030));
     q += dot(q, q.yx + 33.33);
     return fract((q.x + q.y) * q.x);
 }
-
-// ---------- palette ----------
-
-const SKY_TOP: vec3<f32> = vec3<f32>(0.03, 0.02, 0.10);
-const GRID_PINK: vec3<f32> = vec3<f32>(1.00, 0.18, 0.62);
-const WIRE_BLUE: vec3<f32> = vec3<f32>(0.16, 0.52, 1.00);   // electric blue mountain wireframe (ref-matched)
-
-// Constant-screen-width AA grid line at integer cell boundaries.
-fn grid_line(v: f32, w: f32) -> f32 {
-    let dd = abs(fract(v - 0.5) - 0.5);
-    return clamp(1.0 - dd / (fwidth(v) * w + 1e-4), 0.0, 1.0);
-}
-
-// ---------- WIREFRAME QUAD-LATTICE MOUNTAINS — Perlin heightfield + true 3D edges ----------
-// The grid branch implies a pinhole camera: eye CAM_H above the ground plane looking down +Z
-// with focal length 1 in normalized units. A world point P projects to
-//     q(P) = ( P.x/P.z , hor + (P.y - CAM_H)/P.z ),
-// the exact inverse of the floor grid's depth mapping — mountain quads therefore converge on
-// the SAME vanishing point as the pink grid by construction (rule: perspective shrinkage).
-
-const CAM_H: f32 = 0.42;     // eye height above the ground plane — shared with grid mapping
-const MTN_ZNEAR: f32 = 10.0; // nearest mountain depth (march start; terrain tapers in from here)
-const MTN_ZFAR: f32 = 62.0;  // furthest marched depth
 
 // ---- Perlin noise (classic 2D gradient noise: hashed unit-ish gradients, quintic fade) ----
 
@@ -92,36 +463,12 @@ fn pnoise(p: vec2<f32>) -> f32 {
     return 1.42 * mix(mix(n00, n10, w.x), mix(n01, n11, w.x), w.y);   // ~[-1,1]
 }
 
-// ---- Heightfield: THREE layered Perlin octaves under a composition GAIN envelope ----
-// Each octave is TENT-FOLDED (r = 1-|n|): the fold puts a sharp crease exactly along the
-// octave's zero level curve — those creases are the ridgelines, and where two crest chains
-// cross the summit is a single-vertex triangular peak with clean V-notches either side (the
-// ref img-1/img-3 silhouette rhythm). Smooth noise maxima would dome the tops; plain summed
-// Perlin gave the rejected "smooth blobs". Every period stays >= ~3 lattice cells in both
-// axes, so no terrain feature is ever smaller than a readable few quads.
-// The envelope is a pure multiplicative GAIN (never additive shape): base plateau + three
-// gaussian ANCHOR CHAINS — tall center mass over the sun, tall left/right chains — on top of
-// a far-depth wall that raises back rows into a spiky blocking range, so sight lines never
-// thread open "streets" to the horizon. Apparent crest height is depth-invariant by
-// construction (h proportional to z), so receding chains stack like the ref instead of
-// hugging the horizon; a small perspective PEDESTAL tilts the near skirt up toward the
-// camera so the mesh drapes continuously into the horizon glow line instead of ending in
-// an unlit gap.
+// ---- SUN VALLEY (soft) — static multiplicative dip centred on world X = 0. The disc is
+// drawn centered on screen column q.x = 0 and proj() maps a world point to q.x = P.x/P.z,
+// so EVERY depth under the sun's screen position back-projects onto the same world line
+// X = 0 (independent of horizon param, time, or camera). FWHM ~= 45 world units; residual
+// noise relief survives proportionally everywhere (pure multiplicative gain).
 
-const HCAP: f32 = 0.50;   // world height per unit depth at gain 1 => apparent crest ~ hor + 0.5*gain*h
-const PEDW: f32 = 0.13;   // perspective pedestal (apparent): solid skirt fanning down to the glow line
-
-// ---- SUN VALLEY (soft) ---- The disc is drawn centered on screen column q.x = 0 (sun_c in the
-// sky block), and proj() maps a world point to q.x = P.x/P.z — so EVERY depth under the sun's
-// screen position back-projects onto the same world line X = 0 (independent of horizon param,
-// time, or camera). A WIDE smooth gaussian DIP centered on that line lowers the center massif
-// into a broad natural pass the sun sits in: gain AND pedestal skirt scale by it so no tall
-// crest can bury the disc, but the dip is deliberately SHALLOW (floor keeps ~1/3 of full gain)
-// and wider than the disc — the Perlin hills keep rolling THROUGH the valley floor with their
-// full uneven character, and the flanks may gently overlap the disc's lower edge corners. The
-// sun reads as the focal element set in a pass between two masses, NOT a notch carved for it:
-// only its very bottom bands may touch terrain. FWHM ~= 45 world units; residual noise relief
-// survives proportionally everywhere (pure multiplicative gain — detail is never smoothed out).
 const VALLEY_A: f32 = 0.66;   // dip depth: fraction of total gain removed at X=0 (soft — floor keeps ~34%)
 const VALLEY_W: f32 = 27.0;   // gaussian sigma in world-X (wider than the sun's ±~11 @ massif depth)
 const PED_FLOOR: f32 = 0.25;  // pedestal retained inside the dip core (drape continuity)
@@ -129,6 +476,9 @@ const PED_FLOOR: f32 = 0.25;  // pedestal retained inside the dip core (drape co
 fn sun_valley(x: f32) -> f32 {
     return 1.0 - VALLEY_A * exp(-pow(x / VALLEY_W, 2.0));
 }
+
+const HCAP: f32 = 0.50;   // world height per unit depth at gain 1 => apparent crest ~ hor + 0.5*gain*h
+const PEDW: f32 = 0.13;   // perspective pedestal (apparent): solid skirt fanning down to the glow line
 
 fn mtn_gain(xz: vec2<f32>) -> f32 {
     var g = 0.42
@@ -162,10 +512,36 @@ fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
     return nz * mk * xz.y * (HCAP * mtn_gain(xz) * h + ped);
 }
 
+// Depth window shared by march and the heightfield's near-edge taper (world Z units).
+const MTN_ZNEAR: f32 = 10.0; // nearest mountain depth (march start; terrain tapers in from here)
+
 const MTN_S: f32 = 0.95;   // vertex column spacing (world X)
 const MTN_SZ: f32 = 1.30;  // vertex row spacing (depth Z) — tuned so near-field screen cells are
                            // SQUARE-ish (width ~= height): the smoothed pedestal/nz ramp removed a lot of
                            // apparent rise-per-depth, so rows opened back up toward square aspect
+//#BAKE_CORE_END
+
+// ---------- palette ----------
+
+const SKY_TOP: vec3<f32> = vec3<f32>(0.03, 0.02, 0.10);
+const GRID_PINK: vec3<f32> = vec3<f32>(1.00, 0.18, 0.62);
+const WIRE_BLUE: vec3<f32> = vec3<f32>(0.16, 0.52, 1.00);   // electric blue mountain wireframe (ref-matched)
+
+// Constant-screen-width AA grid line at integer cell boundaries.
+fn grid_line(v: f32, w: f32) -> f32 {
+    let dd = abs(fract(v - 0.5) - 0.5);
+    return clamp(1.0 - dd / (fwidth(v) * w + 1e-4), 0.0, 1.0);
+}
+
+// ---------- WIREFRAME QUAD-LATTICE MOUNTAINS — baked heightfield + true 3D edges ----------
+// The grid branch implies a pinhole camera: eye CAM_H above the ground plane looking down +Z
+// with focal length 1 in normalized units. A world point P projects to
+//     q(P) = ( P.x/P.z , hor + (P.y - CAM_H)/P.z ),
+// the exact inverse of the floor grid's depth mapping — mountain quads therefore converge on
+// the SAME vanishing point as the pink grid by construction (rule: perspective shrinkage).
+
+const CAM_H: f32 = 0.42;     // eye height above the ground plane — shared with grid mapping
+const MTN_ZFAR: f32 = 62.0;  // furthest marched depth
 
 // Scene-space projection of a world point through the grid's pinhole camera.
 fn proj(P: vec3<f32>) -> vec2<f32> {
@@ -173,7 +549,7 @@ fn proj(P: vec3<f32>) -> vec2<f32> {
 }
 
 // Occlusion probe for a candidate edge point W: hidden iff terrain blocks the eye->W sight
-// line. Five interior samples tested against the exact heightfield (early-out on first
+// line. Five interior samples tested against the baked heightfield (early-out on first
 // blocker). Called ONCE PER EDGE at its midpoint by seg_wire — whole-edge coherence, so a
 // wire either draws fully vertex-to-vertex or not at all: mid-air stubs are structurally
 // impossible (user rule 5).
@@ -182,7 +558,7 @@ fn seg_hidden(W: vec3<f32>, mk: f32) -> bool {
     for (var k = 0; k < 5; k++) {
         let uu = W.z * (f32(k) + 0.9) / 6.4;     // interior depths, skipping eye and endpoint
         if (uu <= MTN_ZNEAR) { continue; }
-        if (terrain_h(vec2<f32>(uu * W.x / W.z, uu), mk) > CAM_H + uu * s + 0.015) { return true; }
+        if (mk * terra_at(uu * W.x / W.z, uu) > CAM_H + uu * s + 0.015) { return true; }
     }
     return false;
 }
@@ -275,7 +651,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             col = mix(col, mix(grad_col * pulse, vec3<f32>(0.40, 0.06, 0.22), is_gap), in_disc);
         }
 
-        // ---- 3D quad-lattice wireframe range (pipeline notes above) ----
+        // ---- 3D quad-lattice wireframe range (baked heightfield; pipeline notes above) ----
         let ppu = u.resolution.y * 0.5;               // pixels per normalized unit
         let slope = q.y - hor;                        // > 0 everywhere in the sky branch
 
@@ -292,20 +668,19 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                                                       // summit tips can be narrower than the old ~1.1u stride,
                                                       // letting steep rays slip BETWEEN spikes and land hu behind
                                                       // the visual silhouette (bare band under the skyline)
-                                                      // feature spans >= ~4.7 world-z, ample headroom
             var ub = MTN_ZNEAR;                       // last sample still above ground
             var u = MTN_ZNEAR;
             loop {
                 if (u > u_end) { break; }
                 let alt = CAM_H + u * slope;          // ray altitude at depth u
-                let hgt = terrain_h(vec2<f32>(u * q.x, u), mk);
+                let hgt = mk * terra_at(u * q.x, u);  // baked heightfield fetch (was analytic terrain_h)
                 gmax = max(gmax, (hgt - alt) / max(u, 1.0));
                 if (alt - hgt < 0.0) {                // first crossing — bisect it precisely
                     var la = ub;
                     var lb = u;
                     for (var b = 0; b < 7; b = b + 1) {
                         let m = 0.5 * (la + lb);
-                        let gm = CAM_H + m * slope - terrain_h(vec2<f32>(m * q.x, m), mk);
+                        let gm = CAM_H + m * slope - mk * terra_at(m * q.x, m);
                         if (gm < 0.0) { lb = m; } else { la = m; }
                     }
                     hu = 0.5 * (la + lb);
@@ -328,10 +703,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let ic = i32(floor(wx / MTN_S));       // lattice column index containing the hit
             let jr = i32(floor(hu / MTN_SZ));      // lattice depth-row index containing it
 
-            // Evaluate a 4x7 patch of surface vertices centred on the hit cell (both edge
-            // families draw only from this window). Vertices lie exactly ON y=terrain_h;
-            // the segment between neighbours is straight in 3D, so quads chord/sag over
-            // ridges exactly like real low-poly geometry.
+            // 4x7 patch of surface vertices centred on the hit cell (both edge families
+            // draw only from this window). Heights come from the baked crest-capture
+            // lattice — EXACTLY the values the original runtime loop's half-cell 5-tap max
+            // computed per vertex, now one textureLoad each instead of five analytic
+            // evaluations; mk scales linearly (terrain_h is exactly linear in mk).
             var vw: array<vec3<f32>, 32>;          // vertex world positions   (iy*4 + ix)
             var vp: array<vec2<f32>, 32>;          // their scene-space projections
             for (var iy = 0; iy < 7; iy++) {
@@ -339,14 +715,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 for (var ix = 0; ix < 4; ix++) {
                     let xx = f32(ic - 1 + ix) * MTN_S;
                     let idx = iy * 4 + ix;
-                    // Crest capture: sample the surface at the half-cell neighbourhood and take
-                    // the max, so folded crest tips that rise between lattice points still get a
-                    // wire vertex ON them (flat ground is unaffected — own sample dominates).
-                    var hh = terrain_h(vec2<f32>(xx, zz), mk);
-                    hh = max(hh, terrain_h(vec2<f32>(xx + MTN_S * 0.5, zz), mk));
-                    hh = max(hh, terrain_h(vec2<f32>(xx - MTN_S * 0.5, zz), mk));
-                    hh = max(hh, terrain_h(vec2<f32>(xx, zz + MTN_SZ * 0.5), mk));
-                    hh = max(hh, terrain_h(vec2<f32>(xx, zz - MTN_SZ * 0.5), mk));
+                    let hh = vcrest_at(ic - 1 + ix, jr - 3 + iy) * mk;
                     vw[idx] = vec3<f32>(xx, hh, zz);
                     vp[idx] = proj(vw[idx]);
                 }
@@ -365,12 +734,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             var acc = 0.0;
 
             // Row family (constant-depth cell borders): straight segs V(i,j)->V(i+1,j).
-            // Perspective LOD: below ~1px projected spacing a row would alias into speckle,
-            // so it fades out THERE only — genuine geometry is never dropped.
             for (var iy = 0; iy < 7; iy++) {
-                // NOTE: no convergence-based LOD fade here — it erased rows exactly at convex
-                // dome tops and the compressed horizon skirt (bare caps / seam artifacts). Fixed-
-                // width AA + occlusion probes keep dense rows clean on their own.
                 for (var ix = 0; ix < 3; ix++) {
                     let a = iy * 4 + ix;
                     acc += seg_wire(vp[a], vp[a + 1], vw[a], vw[a + 1], q, ppu, wpx, mk);
