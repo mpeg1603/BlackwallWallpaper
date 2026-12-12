@@ -23,8 +23,202 @@ pub struct ImageFrames {
 }
 
 /// Maximum number of frames to load for animated wallpapers (prevents OOM on large GIF/WebP).
-/// If an animation has more than this many frames, we sample evenly across the duration.
+/// If an animation has more than this many frames, we reservoir-sample a subset with even
+/// temporal coverage. This is a hard bound: decoders stream frame-by-frame and never retain
+/// more than `frame_retention_cap` full-canvas snapshots.
 const MAX_ANIMATED_FRAMES: usize = 64;
+
+/// Total RGBA bytes the animated decode may RETAIN across all kept frames (512 MiB default).
+/// The frame cap alone is not enough: a handful of 4K frames (~33 MB each composited) would
+/// still blow past sane daemon memory, so the retention count also shrinks with frame size.
+const ANIM_MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+
+/// How many full-canvas RGBA frames (`layer_bytes` each) an animated decode may retain for a
+/// source of that per-frame size: capped by both `MAX_ANIMATED_FRAMES` and the memory budget,
+/// which reserves three transient layers on top (GIF composite canvas + disposal backup, or the
+/// WebP raw frame buffer). At 4K (3840x2160) this yields ~13 frames (~430 MB retained); at
+/// 1080p and below the flat 64-frame cap dominates. Frames larger than a quarter of the budget
+/// still keep one frame — refusing outright would be worse; `GpuImage::upload` downscales to
+/// GPU limits afterwards anyway.
+fn frame_retention_cap(layer_bytes: usize) -> usize {
+    if layer_bytes == 0 {
+        return MAX_ANIMATED_FRAMES;
+    }
+    let avail = ANIM_MEMORY_BUDGET_BYTES.saturating_sub(3 * layer_bytes);
+    (avail / layer_bytes).clamp(1, MAX_ANIMATED_FRAMES)
+}
+
+/// Deterministic splitmix64 PRNG — reservoir sampling must be reproducible run-to-run so
+/// regression tests and frame dumps are stable. Not cryptographic; only samples frames.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Single-pass frame sampler for animated wallpapers (Algorithm R reservoir sampling).
+///
+/// The total frame count of a GIF/WebP is unknown up front and counting it would require a
+/// full re-decode of huge files, so we keep the first `cap` frames seen and then replace a
+/// uniformly-chosen slot with probability `cap/seen` for each subsequent frame. Every source
+/// frame ends up retained with (approximately) equal probability => even temporal coverage in
+/// expectation, strict memory bound `cap * layer_bytes`, ONE decode pass. Skipped frames cost
+/// nothing retained; compositing callers still process every frame so GIF disposal modes stay
+/// correct.
+///
+/// Frames live as fixed-size slices of ONE preallocated block (no per-frame Vec allocation, no
+/// final concatenation copy — the old two-stack assembly transiently doubled peak RSS). At
+/// finish the blocks are permuted into source order IN PLACE via cycle rotation with a single
+/// frame's worth of staging memory.
+struct FrameReservoir {
+    cap: usize,
+    /// Bytes per full-canvas RGBA frame; block holds `cap * layer` bytes.
+    layer: usize,
+    /// Eligible frames observed so far (including kept ones); drives the replace probability.
+    seen: u64,
+    rng: SplitMix64,
+    meta: Vec<(u64, u64)>, // per slot: (source_index, cumulative_ms_before_frame)
+    block: Vec<u8>,
+}
+
+impl FrameReservoir {
+    fn new(cap: usize, layer: usize, seed: u64) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            layer,
+            seen: 0,
+            rng: SplitMix64(seed),
+            meta: Vec::new(),
+            // One zeroed allocation; committed frames overwrite their slice in place.
+            block: vec![0u8; cap * layer],
+        }
+    }
+
+    /// Call once per decoded frame (in stream order). Returns `Some((slot, source_index))`
+    /// when the caller must retain this frame; pixels go in via [`FrameReservoir::commit`].
+    /// Slot 0 is PINNED to the first eligible frame (wallpapers should always start where the
+    /// source animation starts, and it gives `finish` an exact loop-total invariant); replaces
+    /// only ever target slots 1..cap.
+    fn poll(&mut self) -> Option<(usize, u64)> {
+        let idx = self.seen;
+        self.seen += 1;
+        if (idx as usize) < self.cap && self.meta.len() < self.cap {
+            return Some((self.meta.len(), idx)); // filling phase: keep everything seen so far
+        }
+        if self.cap <= 1 {
+            return None; // pinned frame only
+        }
+        let r = (self.rng.next_u64() % self.seen) as usize; // uniform in [0, seen)
+        if (1..self.cap).contains(&r) {
+            Some((r, idx))
+        } else {
+            None
+        }
+    }
+
+    /// Store this frame's pixels into `slot` (from [`FrameReservoir::poll`]). `pixels` is a
+    /// full-canvas frame of `src_bpp` bytes/pixel (3 = RGB expanded to opaque RGBA, 4 = RGBA);
+    /// GIF callers pass the already-composited canvas with src_bpp=4. `t0_ms` is the cumulative
+    /// display time BEFORE this frame appears; used to stretch kept-frame durations so the
+    /// sampled loop keeps the source animation's pacing.
+    fn commit(&mut self, slot: usize, idx: u64, t0_ms: u64, pixels: &[u8], src_bpp: usize) {
+        let dst = &mut self.block[slot * self.layer..][..self.layer];
+        if slot < self.meta.len() {
+            self.meta[slot] = (idx, t0_ms);
+        } else {
+            self.meta.push((idx, t0_ms));
+        }
+        match src_bpp {
+            4 => {
+                let n = self.layer.min(pixels.len());
+                dst[..n].copy_from_slice(&pixels[..n]);
+            }
+            _ => {
+                for (d, px) in dst.chunks_exact_mut(4).zip(pixels.chunks_exact(src_bpp)) {
+                    d[..src_bpp.min(3)].copy_from_slice(&px[..3]);
+                    if src_bpp == 3 {
+                        d[3] = 255;
+                    } else {
+                        d[3] = px[3];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sort kept frames into source order and build the output stack + durations IN PLACE.
+    /// Duration of a kept frame spans the gap to the next kept frame (its own delay when every
+    /// frame was kept), so `sum(durations) ~= total_ms`: loop timing matches the source
+    /// animation instead of collapsing to N/cap of it. `total_ms` = cumulative time through the
+    /// LAST decoded frame; the final kept slot's tail extends to there. Returns the reordered
+    /// block truncated to exactly the kept frames.
+    fn finish(mut self, total_ms: u64) -> (Vec<u8>, Vec<u32>) {
+        let n = self.meta.len();
+        // Durations from the cumulative timeline, in SOURCE order.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&s| self.meta[s].0);
+        let meta_sorted: Vec<(u64, u64)> = order.iter().map(|&s| self.meta[s]).collect();
+        let mut durations: Vec<u64> = Vec::with_capacity(n);
+        for i in 0..n {
+            let t0 = meta_sorted[i].1;
+            let end = if i + 1 < n { meta_sorted[i + 1].1 } else { total_ms };
+            durations.push(end.saturating_sub(t0).clamp(20, u32::MAX as u64));
+        }
+
+        // Permute block slices into source order in place (see the cycle-walk comment below):
+        // output position j must end up holding the frame of slot `order[j]`.
+        let mut needs_move = false;
+        for (j, &s) in order.iter().enumerate() {
+            if s != j {
+                needs_move = true;
+                break;
+            }
+        }
+        if needs_move {
+            let layer = self.layer;
+            let block = &mut self.block[..n * layer]; // tail slots are unused; shrink view
+            // Two single-frame staging buffers (one holds the cycle head, one stages copies —
+            // the borrow checker can't prove disjoint slices of `block`; an extra memcpy per
+            // move is negligible next to decoding a frame).
+            let mut hold = vec![0u8; layer];
+            let mut tmp = vec![0u8; layer];
+            let mut done = vec![false; n];
+            for start in 0..n {
+                if done[start] || order[start] == start {
+                    continue;
+                }
+                // Cycle walk: c_{k+1} = order[c_k]. Since order[j] is the slot destined for
+                // position j, this means content(c_{k+1}) belongs at position c_k and the head
+                // wraps around: content(c_0) -> position c_{last}. I.e. rotate-left along cyc.
+                let mut cyc = vec![start];
+                done[start] = true;
+                let mut c = order[start];
+                while c != start {
+                    cyc.push(c);
+                    done[c] = true;
+                    c = order[c];
+                }
+                hold.copy_from_slice(&block[cyc[0] * layer..][..layer]);
+                for k in 1..cyc.len() {
+                    tmp.copy_from_slice(&block[cyc[k] * layer..][..layer]);
+                    block[cyc[k - 1] * layer..][..layer].copy_from_slice(&tmp);
+                }
+                block[cyc[cyc.len() - 1] * layer..][..layer].copy_from_slice(&hold);
+            }
+        }
+
+        self.block.truncate(n * self.layer);
+        let durations = durations.into_iter().map(|d| d as u32).collect();
+        (self.block, durations)
+    }
+}
 
 /// Decode any supported wallpaper image from disk. The format is detected from the
 /// file *content* (magic bytes), not its name — extensionless or misnamed files
@@ -54,8 +248,8 @@ pub fn decode(path: &Path) -> Result<ImageFrames, EngineError> {
     };
 
     match fmt {
-        Some(Fmt::Gif) => decode_gif_bounded(&path),
-        Some(Fmt::Webp) => decode_webp_bounded(&path),
+        Some(Fmt::Gif) => decode_gif_streaming(&path),
+        Some(Fmt::Webp) => decode_webp_streaming(&path),
         Some(Fmt::Png) | Some(Fmt::Jpeg) => decode_still(&path),
         None => Err(EngineError(format!(
             "unsupported image '{}': not a png/jpeg/gif/webp file",
@@ -162,7 +356,13 @@ fn decode_gif_first_frame(path: &Path) -> Result<ImageFrames, EngineError> {
     Ok(ImageFrames { width: cw, height: ch, rgba: canvas, frame_count: 1, durations_ms: vec![0] })
 }
 
-fn decode_gif_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
+/// Streaming GIF decode: ONE pass, bounded memory.
+/// Every frame is composited onto a running canvas exactly as before (disposal modes,
+/// sub-rect offsets and transparency all stay correct even for frames we do NOT keep), but at
+/// most `frame_retention_cap` full-canvas snapshots are retained via reservoir sampling —
+/// the old "decode everything into a Vec<Vec<u8>>, then sample" approach materialized hundreds
+/// of 4K frames (~33 MB each) and got the daemon OOM-killed before any cap applied.
+fn decode_gif_streaming(path: &Path) -> Result<ImageFrames, EngineError> {
     let file = File::open(path).map_err(|e| EngineError(format!("gif open failed: {e}")))?;
     // Full-canvas RGBA per frame (transparency baked into the alpha channel);
     // disposal/offset compositing happens below.
@@ -178,17 +378,30 @@ fn decode_gif_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
         return Err(EngineError("gif has zero canvas size".into()));
     }
     let layer = (cw as usize) * (ch as usize) * 4;
+    let mut res = FrameReservoir::new(frame_retention_cap(layer), layer, 0x6B1FF0_0DDA7A5C11);
 
-    // Compositing state: running canvas + pre-frame snapshot for disposals.
+    // Compositing state: running canvas + pre-frame snapshot for disposals. Both are reused
+    // across frames (no per-frame allocation churn like the old `canvas.clone()` did).
     let mut canvas = vec![0u8; layer];
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    let mut durations = Vec::new();
+    let mut backup: Vec<u8> = Vec::new();
+
+    let mut cum_ms: u64 = 0;
 
     while let Some(frame) = dec.read_next_frame().map_err(|e| EngineError(format!("gif frame: {e}")))? {
         if frame.needs_user_input {
             continue; // Netscape-style junk frames
         }
-        let backup = canvas.clone();
+        // Retention depends only on stream position, so decide BEFORE compositing.
+        let slot = res.poll();
+
+        // Background/Previous disposal: the area reverts for the next frame — restoring the
+        // full pre-frame snapshot is equivalent for display purposes (and correct even when
+        // intermediate frames were skipped). Only needed unless this frame disposes Keep.
+        let needs_backup = !matches!(frame.dispose, gif::DisposalMethod::Keep);
+        if needs_backup {
+            backup.resize(layer, 0);
+            backup.copy_from_slice(&canvas);
+        }
 
         // Blit the (sub-rect) frame onto the canvas, honouring alpha.
         let fw = u32::from(frame.width).min(cw);
@@ -218,47 +431,24 @@ fn decode_gif_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
             }
         }
 
-        frames.push(std::mem::take(&mut canvas));
-        durations.push(((frame.delay as u32) * 10).max(20)); // delay units = 10ms; clamp silly-fast
-
-        match frame.dispose {
-            gif::DisposalMethod::Keep => {
-                canvas = frames.last().unwrap().clone();
-            }
-            // Background/Previous: the area reverts for the next frame — restoring
-            // the full pre-frame snapshot is equivalent for display purposes.
-            _ => canvas = backup,
+        if let Some((slot, idx)) = slot {
+            res.commit(slot, idx, cum_ms, &canvas, 4);
         }
+        // delay units = 10ms; clamp silly-fast (same effective durations the old code used)
+        let eff = ((frame.delay as u64) * 10).max(20);
+
+        if needs_backup {
+            canvas.copy_from_slice(&backup);
+        }
+        cum_ms += eff;
     }
 
-    if frames.is_empty() {
+    if res.seen == 0 {
         return Err(EngineError("gif has no frames".into()));
     }
-    let rgba: Vec<u8> = frames.into_iter().flatten().collect();
+    let (rgba, durations) = res.finish(cum_ms);
 
     Ok(ImageFrames { width: cw, height: ch, rgba, frame_count: durations.len(), durations_ms: durations })
-}
-
-/// Bounded GIF decoder: if animation exceeds MAX_ANIMATED_FRAMES, sample evenly.
-fn decode_gif_bounded(path: &Path) -> Result<ImageFrames, EngineError> {
-    let all = decode_gif_unbounded(path)?;
-    if all.frame_count <= MAX_ANIMATED_FRAMES { return Ok(all); }
-
-    // Sample evenly across duration: pick indices 0, stride/2, stride... until done.
-    let mut frames_out: Vec<u8> = vec![];
-    let mut durations_sampled: Vec<u32> = vec![];
-    let stride = all.frame_count as f64 / MAX_ANIMATED_FRAMES as f64;
-
-    for i in 0..MAX_ANIMATED_FRAMES {
-        let src_idx = (i as f64 * stride).floor() as usize;
-        if src_idx >= all.frame_count { break; } // safety clamp
-
-        let off = src_idx * (all.width as usize) * (all.height as usize) * 4;
-        frames_out.extend_from_slice(&all.rgba[off..]);
-        durations_sampled.push(all.durations_ms[src_idx].max(20));
-    }
-
-    Ok(ImageFrames { width: all.width, height: all.height, rgba: frames_out, frame_count: durations_sampled.len(), durations_ms: durations_sampled })
 }
 
 
@@ -276,7 +466,13 @@ fn webp_normalize(raw: &[u8], bpp: usize) -> Vec<u8> {
     out
 }
 
-fn decode_webp_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
+/// Streaming animated-WebP decode: ONE pass, bounded memory (see [`decode_gif_streaming`] for
+/// why). `image_webp` composites each ANMF onto its internal canvas and hands back a full-frame
+/// buffer on every `read_frame` call, so skipping retention never breaks correctness — we still
+/// decode every frame, we just don't KEEP more than `frame_retention_cap` of them. One raw
+/// buffer is reused for the whole animation (the old loop allocated + normalized a fresh
+/// full-canvas copy per frame: hundreds of 4K allocations that fueled the OOM kill).
+fn decode_webp_streaming(path: &Path) -> Result<ImageFrames, EngineError> {
     let file = BufReader::new(
         File::open(path).map_err(|e| EngineError(format!("webp open failed: {e}")))?,
     );
@@ -301,50 +497,40 @@ fn decode_webp_unbounded(path: &Path) -> Result<ImageFrames, EngineError> {
         });
     }
 
-    // Animated webp: first frame via read_image, the rest via read_frame.
-    let mut frames = Vec::new();
-    let mut durations = Vec::new();
+    // Animated webp: first frame via read_image, the rest via read_frame — both write into the
+    // SAME reused buffer (read_frame asserts its length equals output_buffer_size exactly).
+    let raw_size = dec.output_buffer_size().ok_or_else(|| EngineError("webp buffer overflow".into()))?;
+    let mut res = FrameReservoir::new(frame_retention_cap((w as usize) * (h as usize) * 4), (w as usize) * (h as usize) * 4, 0xC7FE_8BAD_E15E_D00D);
 
-    let mut raw = vec![0u8; dec.output_buffer_size().ok_or_else(|| EngineError("webp buffer overflow".into()))?];
+    // Cumulative display time before the current frame; drives sampled-loop pacing.
+    let mut cum_ms: u64 = 0;
+
+    let mut raw = vec![0u8; raw_size];
     dec.read_image(&mut raw).map_err(|e| EngineError(format!("webp frame: {e:?}")))?;
-    frames.push(webp_normalize(&raw, bpp));
-    durations.push(100); // default for the first frame (ANMF often omits its duration)
+    if let Some((slot, idx)) = res.poll() {
+        res.commit(slot, idx, cum_ms, &raw, bpp); // normalizes RGB->RGBA in place into the block
+    }
+    cum_ms += 100; // default for the first frame (ANMF often omits its duration)
 
     loop {
-        let mut raw = vec![0u8; dec.output_buffer_size().unwrap_or((w as usize) * (h as usize) * bpp)];
         match dec.read_frame(&mut raw) {
             Ok(dur_ms) => {
-                frames.push(webp_normalize(&raw, bpp));
-                durations.push((dur_ms as u32).max(20));
+                if let Some((slot, idx)) = res.poll() {
+                    res.commit(slot, idx, cum_ms, &raw, bpp);
+                }
+                cum_ms += (dur_ms as u64).max(20); // clamp silly-fast, same as before
             }
             Err(image_webp::DecodingError::NoMoreFrames) => break,
             Err(e) => return Err(EngineError(format!("webp animation: {e:?}"))),
         }
     }
 
-    Ok(ImageFrames { width: w, height: h, rgba: frames.concat(), frame_count: frames.len(), durations_ms: durations })
-}
-
-/// Bounded WebP decoder: if animation exceeds MAX_ANIMATED_FRAMES, sample evenly.
-fn decode_webp_bounded(path: &Path) -> Result<ImageFrames, EngineError> {
-    let all = decode_webp_unbounded(path)?;
-    if all.frame_count <= MAX_ANIMATED_FRAMES { return Ok(all); }
-
-    // Sample evenly across duration.
-    let mut frames_out: Vec<u8> = vec![];
-    let mut durations_sampled: Vec<u32> = vec![];
-    let stride = all.frame_count as f64 / MAX_ANIMATED_FRAMES as f64;
-
-    for i in 0..MAX_ANIMATED_FRAMES {
-        let src_idx = (i as f64 * stride).floor() as usize;
-        if src_idx >= all.frame_count { break; }
-
-        let off = src_idx * (all.width as usize) * (all.height as usize) * 4;
-        frames_out.extend_from_slice(&all.rgba[off..]);
-        durations_sampled.push(all.durations_ms[src_idx].max(20));
+    if res.seen == 0 {
+        return Err(EngineError("webp has no frames".into()));
     }
+    let (rgba, durations) = res.finish(cum_ms);
 
-    Ok(ImageFrames { width: all.width, height: all.height, rgba: frames_out, frame_count: durations_sampled.len(), durations_ms: durations_sampled })
+    Ok(ImageFrames { width: w, height: h, rgba, frame_count: durations.len(), durations_ms: durations })
 }
 
 
@@ -825,4 +1011,223 @@ fn test_decode_bad_files_return_errors() {
     // Missing file: Err, not panic.
     assert!(decode(&dir.join("does-not-exist.png")).is_err());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ------------------- animated-memory-bound regression tests --------------------
+
+#[cfg(test)]
+mod memory_bounds {
+    use super::*;
+
+    /// Peak RSS (VmHWM) of this process in kB — memory evidence for the OOM fixes.
+    fn vmhwm_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// The retention cap must shrink with frame size so the TOTAL retained bytes stay under
+    /// ANIM_MEMORY_BUDGET_BYTES even when 64 frames would be fine count-wise (this is what
+    /// OOM-killed the daemon on 4K animated WebP: hundreds of ~33 MB full-canvas frames).
+    #[test]
+    fn retention_cap_respects_frame_count_and_byte_budget() {
+        // Small frames: flat frame cap dominates.
+        assert_eq!(frame_retention_cap(64 * 64 * 4), MAX_ANIMATED_FRAMES);
+        // 1080p (~8.3 MB/frame): budget allows ~61, under the 64 cap.
+        let fhd = 1920usize * 1080 * 4;
+        assert_eq!(frame_retention_cap(fhd), ANIM_MEMORY_BUDGET_BYTES / fhd - 3);
+        // 4K (~33 MB/frame): ~13 frames — NOT 64 (that would be 2.1 GB retained).
+        let uhd = 3840usize * 2160 * 4;
+        let cap4k = frame_retention_cap(uhd);
+        assert!(cap4k < MAX_ANIMATED_FRAMES, "4K must sample below the flat cap");
+        assert!(cap4k * uhd <= ANIM_MEMORY_BUDGET_BYTES, "retained bytes over budget");
+        // Even a frame larger than the whole budget keeps exactly one (GPU upload downscales).
+        assert_eq!(frame_retention_cap(usize::MAX / 2), 1);
+    }
+
+    /// Reservoir invariants: fills to cap, never exceeds it, deterministic for a fixed seed,
+    /// covers the stream temporally, permutation into source order is correct, and duration
+    /// spans telescope back to the source total.
+    #[test]
+    fn reservoir_samples_evenly_and_keeps_timing() {
+        let n = 10_000u64;
+        let mut r1 = FrameReservoir::new(8, 4, 42);
+        // Second instance with the same seed must select the exact same frames.
+        let mut sel1: Vec<(usize, u64)> = Vec::new();
+        let mut sel2: Vec<(usize, u64)> = Vec::new();
+        for i in 0..n {
+            if let Some(p) = r1.poll() {
+                // Distinct byte pattern per source frame so we can verify ordering post-finish.
+                r1.commit(p.0, p.1, i * 50, &[i as u8; 4], 4);
+                sel1.push(p);
+            }
+        }
+        let mut r2 = FrameReservoir::new(8, 4, 42);
+        for i in 0..n {
+            if let Some(p) = r2.poll() {
+                r2.commit(p.0, p.1, i * 50, &[i as u8; 4], 4);
+                sel2.push(p);
+            }
+        }
+        assert_eq!(r1.meta.len(), 8);
+        assert_eq!(sel1, sel2, "reservoir must be reproducible for a fixed seed");
+        // Slot 0 is pinned to the very first frame (loop always starts at the source start).
+        assert_eq!(sel1[0], (0, 0));
+        let r1_want: Vec<(u64, u64)> = r1.meta.clone(); // final kept set BEFORE finish consumes it
+
+        let (rgba, durs) = r1.finish(n * 50);
+        // Spans >= one frame delay each; total == source duration exactly (telescoping sum).
+        assert_eq!(durs.len(), 8);
+        assert!(durs.iter().all(|d| *d >= 20));
+        let total: u64 = durs.iter().map(|d| *d as u64).sum();
+        assert_eq!(total, n * 50, "sampled loop must keep the source animation's pacing");
+        // In-place permutation correctness: build the expected final set from meta (the poll
+        // HISTORY in sel1 includes entries later overwritten by replacements) and check that
+        // output blocks appear in SOURCE order. Each frame's pixels were `idx as u8` x4 — but
+        // idx >= 256 aliases mod 256, so also require the source indices to be increasing.
+        assert_eq!(rgba.len(), 8 * 4);
+        let mut final_meta: Vec<(u64, u64)> = r1_want.clone();
+        final_meta.sort_by_key(|k| k.0);
+        for (out_i, (idx, _)) in final_meta.iter().enumerate() {
+            assert_eq!(
+                &rgba[out_i * 4..][..4],
+                &[*idx as u8; 4],
+                "frame order wrong after permutation at output {out_i}"
+            );
+        }
+        // Temporal coverage: kept frames spread across the whole stream, not bunched at front.
+        let idxs: Vec<u64> = final_meta.iter().map(|k| k.0).collect();
+        assert!(idxs.windows(2).all(|w| w[1] > w[0]), "indices must be unique+sorted");
+        assert!(*idxs.last().unwrap() > n / 2, "coverage must reach late frames: {idxs:?}");
+
+        // Shorter-than-cap animation: everything kept in order, durations are exact per-frame delays.
+        let mut r = FrameReservoir::new(64, 8, 7); // layer = 8 => two RGBA pixels per frame
+        for i in 0..3 {
+            if let Some((slot, idx)) = r.poll() {
+                r.commit(slot, idx, i * 100, &[i as u8; 4], 4);
+            }
+        }
+        let (rgba, durs) = r.finish(300);
+        assert_eq!(durs, vec![100, 100, 100]);
+        assert_eq!(&rgba[..4], &[0, 0, 0, 0]); // frame 0's pixels intact after no-op permutation
+        assert_eq!(&rgba[8..12], &[1, 1, 1, 1]); // (frames are i-as-u8 x4 + zero padding to layer)
+        assert_eq!(&rgba[16..20], &[2, 2, 2, 2]);
+
+        // RGB (3-byte source) expansion to opaque RGBA.
+        let mut r = FrameReservoir::new(4, 8, 9); // output layer 8 bytes; src has 2 RGB pixels (6) + padding
+        if let Some((slot, idx)) = r.poll() {
+            r.commit(slot, idx, 0, &[10, 20, 30, 40, 50, 60], 3);
+        }
+        let (rgba, _) = r.finish(100);
+        assert_eq!(&rgba[..8], &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    /// End-to-end OOM regression: synthesize an animated GIF with more frames than
+    /// MAX_ANIMATED_FRAMES on a large canvas, decode via the PUBLIC path, and assert the
+    /// retained stack is bounded (count AND bytes), timings stay sane, and frame content is
+    /// intact (right palette color, opaque — not garbage/black from skipped compositing).
+    #[test]
+    fn synthetic_large_gif_is_bounded_and_intact() {
+        const W: u16 = 1920;
+        const H: u16 = 1080;
+        const N: usize = 96; // > MAX_ANIMATED_FRAMES => exercises the sampling path
+        const DELAY_CS: u16 = 3; // 30 ms per frame
+
+        // 16 solid colors, index i identifies source frames (i mod 16) so we can verify that
+        // kept frames carry real content and come from all over the animation.
+        let color_of = |i: usize| -> [u8; 3] { [((i * 37 + 11) % 256) as u8, ((i * 83 + 29) % 256) as u8, ((i * 17 + 200) % 256) as u8] };
+        let palette: Vec<u8> = (0..16usize).flat_map(|i| color_of(i)).collect();
+
+        let dir = std::env::temp_dir().join("blackwall-gifmem-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("biganim.gif");
+        {
+            let mut enc = gif::Encoder::new(std::fs::File::create(&path).unwrap(), W, H, &palette).unwrap();
+            for i in 0..N {
+                // Alternate disposal methods: skipped frames must still composite correctly.
+                enc.write_frame(&gif::Frame {
+                    delay: DELAY_CS,
+                    dispose: if i % 2 == 0 { gif::DisposalMethod::Keep } else { gif::DisposalMethod::Background },
+                    width: W,
+                    height: H,
+                    buffer: vec![(i % 16) as u8; usize::from(W) * usize::from(H)].into(),
+                    ..Default::default()
+                }).unwrap();
+            }
+        }
+
+        let before = vmhwm_kb();
+        let f = decode(&path).expect("synthetic gif must decode");
+        let hwm_delta_mb = (vmhwm_kb().saturating_sub(before)) / 1024;
+        crate::logln!("[test] synthetic {}x{}x{N} gif: kept {} frames, VmHWM +{} MB", W, H, f.frame_count, hwm_delta_mb);
+
+        let layer = usize::from(W) * usize::from(H) * 4;
+        let expect_cap = frame_retention_cap(layer).min(N);
+        assert_eq!(f.width, u32::from(W));
+        assert_eq!(f.height, u32::from(H));
+        // Hard bounds: never more frames than allowed, never more bytes than the stack implies.
+        assert!(f.frame_count <= MAX_ANIMATED_FRAMES, "frame cap violated: {}", f.frame_count);
+        assert_eq!(f.frame_count, expect_cap.min(MAX_ANIMATED_FRAMES), "reservoir must fill to cap for N > cap");
+        assert_eq!(f.rgba.len(), f.frame_count * layer);
+
+        // Timings: one entry per kept frame, all clamped >= 20 ms, loop total == source total.
+        assert_eq!(f.durations_ms.len(), f.frame_count);
+        assert!(f.durations_ms.iter().all(|d| *d >= 20));
+        let src_total = N as u64 * (DELAY_CS as u64 * 10);
+        let loop_total: u64 = f.durations_ms.iter().map(|d| *d as u64).sum();
+        assert_eq!(loop_total, src_total, "loop pacing must match the source animation");
+
+        // Content intact: every kept frame is one of our 16 solid palette colors, fully opaque.
+        let pal_rgb: std::collections::HashSet<[u8; 3]> = (0..16usize).map(color_of).collect();
+        let mut seen_colors = std::collections::HashSet::new();
+        for i in 0..f.frame_count {
+            let off = i * layer + layer / 2; // center pixel of each frame
+            let px = [f.rgba[off], f.rgba[off + 1], f.rgba[off + 2]];
+            assert_eq!(f.rgba[off + 3], 255, "frame {i}: alpha lost");
+            assert!(pal_rgb.contains(&px), "frame {i}: garbage pixel {px:?} (compositing broken?)");
+            seen_colors.insert(px);
+        }
+        // With a fixed seed and 96 sources over 16 colors, sampling must not collapse to one color.
+        assert!(seen_colors.len() >= 8, "temporal coverage collapsed: {seen_colors:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Real user media that OOM-killed the daemon (Dec 12 journal): opt-in via
+    /// BLACKWALL_REAL_MEDIA=1 AND file presence, so CI/no-file machines no-op. Prints VmHWM as
+    /// memory evidence and asserts the same hard bounds as the synthetic test.
+    #[test]
+    fn real_user_media_memory_regression() {
+        if std::env::var("BLACKWALL_REAL_MEDIA").ok().as_deref() != Some("1") {
+            return; // opt-in: decodes multi-GB-source animations, slow
+        }
+        let dir = std::path::Path::new("/home/null/Pictures/Wallpapers");
+        for name in [
+            "citadel-district-in-cyberpunk-city.3840x2160.webp", // 900 frames @ 4K
+            "abstract-purple-topo.3840x2160.webp",               // 300 frames @ 4K
+            "ruins_live.gif",                                    // small GIF: must still work
+        ] {
+            let p = dir.join(name);
+            if !p.exists() {
+                continue; // no-op where the user's media isn't present
+            }
+            let before = vmhwm_kb();
+            let t0 = std::time::Instant::now();
+            let f = decode(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            crate::logln!(
+                "[test] {name}: {}x{} kept {} frames, {:.1}s decode, VmHWM +{} MB",
+                f.width, f.height, f.frame_count, t0.elapsed().as_secs_f64(),
+                (vmhwm_kb().saturating_sub(before)) / 1024
+            );
+            assert!(f.frame_count <= MAX_ANIMATED_FRAMES, "{name}: frame cap violated");
+            let layer = f.width as usize * f.height as usize * 4;
+            assert_eq!(f.rgba.len(), f.frame_count * layer, "{name}: stack size mismatch");
+            assert!(f.durations_ms.len() == f.frame_count && f.durations_ms.iter().all(|d| *d >= 20));
+        }
+    }
 }
