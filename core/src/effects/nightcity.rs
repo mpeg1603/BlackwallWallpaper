@@ -5,9 +5,9 @@
 //! districts), rooflines varied with setbacks, slopes and rooftop clutter (AC
 //! blocks, water towers, construction cranes), saturated neon strips and glowing
 //! billboard panels riding the mid-ground walls, smog fog dissolving each layer
-//! toward a hot horizon glow, a dark reflective street under a STRAIGHT curb with
-//! only a dim curb-hugging bleed and sparse light speckles (no red wash), faint
-//! drizzle and one slow searchlight stirring
+//! toward a hot horizon glow, a dry dark road strip at the very bottom with two lanes
+//! of distant car-light streaks (warm-white headlights one way, red taillights the other),
+//! faint drizzle and one slow searchlight stirring
 //! the haze. Purely procedural in normalized coords: works portrait -> ultrawide
 //! because every feature is hashed from world-space cells, never from screen
 //! position. Colors are authored display-referred and linearized on write
@@ -16,7 +16,7 @@
 pub const EFFECT: super::Effect = super::Effect {
     id: "nightcity",
     name: "Night City",
-    description: "Rainy neon megacity skyline: layered towers, window grids, glowing signs, wet-street light pools.",
+    description: "Rainy neon megacity skyline: layered towers, window grids, glowing signs, dry road strip with distant car-light trails.",
     wgsl: r#"
 struct Uniforms {
     time: f32,
@@ -35,6 +35,11 @@ fn hash12(p: vec2<f32>) -> f32 {
 }
 fn hash11(p: f32) -> f32 {
     return fract(sin(p * 269.5) * 43758.5453);
+}
+
+// periodic wrap into [0, m) — this naga build has no built-in mod()
+fn wrapf(x: f32, m: f32) -> f32 {
+    return x - m * floor(x / m);
 }
 
 // smooth value noise, quintic interpolation
@@ -87,7 +92,7 @@ fn layerStats(li: f32) -> vec3<f32> {
     } else if (li < 3.5) {
         return vec3<f32>(-0.72, 0.96, 0.12);  // billboard wall
     }
-    return vec3<f32>(-1.04, 0.66, 0.18);      // foreground rooftops, dark and low
+    return vec3<f32>(-2.50, 2.80, 0.20);      // foreground walls extend down to bottom edge (facade grounding)
 }
 
 @fragment
@@ -103,6 +108,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let neonA    = clamp(u.p1.x, 0.0, 2.5);           // sign amount + brightness
     let motion   = clamp(u.p1.y, 0.0, 3.0);           // animation speed
     let tM = u.time * motion;
+
+    // Top edge of the foreground road strip. Viewport y runs [-1, +1] (normalized
+    // to frame height), so this sits at the bottom ~8% of the screen. NO facade
+    // pixel is drawn below it — buildings terminate flush here and the road band
+    // is painted afterwards as the frontmost bottom layer (see "foreground road").
+    let yFloor = -0.84;
 
     // ---------- smoggy sky: murky top falling into a hot city glow band ----
     var col = mix(vec3<f32>(0.038, 0.045, 0.068), vec3<f32>(0.075, 0.058, 0.060),
@@ -176,7 +187,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let inAnt = step(dx, bw * 0.018) * step(p.y, topY + antH);
 
         let inBuilding = clamp(inMain + tier + inAnt, 0.0, 1.0);
-        let onFacade = inBuilding > 0.5;
+        // tower masks have no lower bound by design (columns run down from the roof),
+        // so gate every facade at the road line — walls/columns must never cover the street
+        let onFacade = inBuilding > 0.5 && p.y >= yFloor;
 
         // ----- facade body: near-black pricked with a hashed window grid ----
         var fcol = vec3<f32>(0.0);
@@ -434,84 +447,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // ---------- wet street strip: calm rain-slick road ---------------------
-    // near-black asphalt wearing only two quiet reflection layers: a dim color
-    // bleed hugging the curb (city light spilled on wet pavement, pure 1D column
-    // noise = perfectly stretched vertical smear) and sparse hashed speckle dots
-    // standing in for skyline lights broken up by the road texture — the refs'
-    // pixel-reflection look. The curb is a CONSTANT y: the previous vnoise-wobbled
-    // boundary made every street feature trace an ugly horizontal wave through the
-    // tower bases — that artifact is gone.
-    // 2026-12 user fix ("ugly red layer at the bottom"): the old wide neon pools
-    // ran full palette saturation (neonPalette includes pure red) at gain 0.42
-    // with a decay too shallow for the band's 0.28-unit depth, so overlapping
-    // pools stacked into an opaque red slab across the whole foreground. The bleed
-    // now stays dim, decays steeply hugging the curb, and the dot field never draws
-    // a red family — the strip reads as dark reflective road with scattered lights.
-    let gLine = -0.72;   // straight curb line
-    if (p.y < gLine) {
-        let depth = gLine - p.y;                             // 0 at curb, grows toward viewer
-        // base asphalt: dark and quiet, gently lighter toward the curb lip
-        let up = smoothstep(gLine - 0.5, gLine, p.y); // 0 far below .. 1 at skyline edge
-        col = mix(col, mix(vec3<f32>(0.014, 0.016, 0.028), vec3<f32>(0.030, 0.027, 0.042), up), 0.9);
-
-        let poolA = min(neonA / 1.2, 1.0);
-        if (poolA > 0.05) {
-            var glowSum = vec3<f32>(0.0);
-            for (var j: f32 = 0.0; j < 4.0; j += 1.0) {
-                let hj1 = hash11(j * 7.3 + 1.9);
-                let hj2 = hash11(j * 3.1 + 8.4);
-                let px = (hj1 - 0.5) * u.aspect * 1.8 + sin(tM * 0.05 + j * 2.3) * 0.07;
-
-                // wide soft pools: low frequency along x, never per-pixel chop
-                let pw = mix(0.3, 0.8, hj2);
-                let poolMask = exp(-pow(abs(p.x - px) / pw, 2.0));
-
-                // smear streaks: column noise sampled WITHOUT a y term (perfectly
-                // vertical stretch), plus one finer octave that still stays broad
-                let wob  = vnoise(vec2<f32>(p.x * 9.0 + tM * 0.12 * (hj2 - 0.5), j * 7.7));
-                let fine = vnoise(vec2<f32>(p.x * 28.0, j * 3.3));
-                let streak = 0.45 + 0.40 * wob + 0.15 * fine;
-
-                // the bleed hugs the curb and is gone by mid-band — light spill on
-                // road receding away from the skyline (a shallow decay stretched it
-                // into a continuous wash across the strip, hence this steepness)
-                let fall = exp(-depth * mix(6.5, 9.5, hj1));
-
-                glowSum += neonPalette(fract(hj1 * 4.1 + j * 0.31)) * poolMask * streak * fall;
-            }
-            // low gain: even overlapping pure-red pools peak at a dim wine tone,
-            // never an opaque slab (ref 5's field stays near-black with dark lights)
-            col += glowSum * 0.16 * mix(0.35, 1.0, poolA);
-
-            // one broad wet sheen under the curb (soft band, not sin-stripes)
-            col += vec3<f32>(0.10, 0.10, 0.12) * exp(-abs(p.y - gLine + 0.06) * 9.0) * 0.45;
-        }
-
-        // ----- sparse reflection speckles across the whole band ---------------
-        // hashed cell grid, ~10% of cells light as a dim dot in one of the
-        // skyline's hue families (mostly sodium gold, rare cyan/magenta accents —
-        // no red family here so the field can never wash warm-red). Static hash:
-        // identical at every timestamp and motion setting, keeps the road calm.
-        let cg = vec2<f32>(p.x * 30.0, p.y * 46.0);
-        let cci = floor(cg);
-        let hd = hash12(cci + vec2<f32>(57.3, 91.7));
-        if (hd < 0.10) {
-            let hh = hash12(cci * 1.37 + vec2<f32>(8.1, 3.9));
-            var dcol = vec3<f32>(1.00, 0.62, 0.30);                 // sodium gold
-            if (hh > 0.80) { dcol = vec3<f32>(0.35, 0.85, 1.00); }  // cyan accent
-            if (hh > 0.94) { dcol = vec3<f32>(0.95, 0.40, 0.75); }  // magenta accent
-            let cf = fract(cg) - 0.5;
-            let dm = smoothstep(0.30, 0.16, max(abs(cf.x), abs(cf.y)));
-            let hb = hash12(cci * 2.11 + vec2<f32>(4.7, 9.3));
-            let dAmp = mix(0.10, 0.30, hb) * exp(-depth * 2.2) * mix(0.3, 1.0, poolA);
-            col += dcol * dm * dAmp;
-        }
-
-        // curb lip: faint warm line where the tower bases meet the road
-        col += vec3<f32>(0.10, 0.068, 0.058) * exp(-abs(p.y - gLine) * 14.0);
-    }
-
     // ---------- one slow searchlight stirring the smog ---------------------
     // kept as a whisper of moving haze — refs have no hard beams, and frozen
     // wedges in stills read as artifacts; fades out entirely at motion=0
@@ -539,6 +474,54 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // drifting fog band hugging the skyline base (depth between near and far walls)
     let mist = fbm(vec2<f32>(p.x * 1.3 + tM * 0.02, p.y * 2.6 - tM * 0.008));
     col += vec3<f32>(0.075, 0.045, 0.055) * mist * haze * exp(-abs(p.y + 0.18) * 2.1);
+
+    // ---------- foreground road strip: dry asphalt + two lanes of car lights ----
+    // Bottom ~8% of the frame (y < yFloor). This REPLACES every pixel outright — no
+    // facade, window dot, sign or fog can bleed through — so nothing below the skyline
+    // ever reads as water again. Buildings terminate flush at yFloor via the onFacade
+    // gate above; this strip is the frontmost bottom layer drawn on top of everything.
+    if (p.y < yFloor) {
+        // DRY asphalt: dark gray with a slow tonal drift and fine static grain so the
+        // band reads as road surface, not void. No sheen band, no color bleed from the
+        // skyline, no speckle reflections — nothing wet about it.
+        let mott  = vnoise(vec2<f32>(p.x * 4.0 + 11.7, p.y * 5.0));            // broad drift along the road
+        let grain = hash12(floor(vec2<f32>(p.x * 220.0, p.y * 260.0)));        // static fine asphalt grain
+        col = vec3<f32>(0.088, 0.089, 0.100) + vec3<f32>(0.016) * (mott - 0.5)
+            + vec3<f32>(0.018) * (grain - 0.5);
+
+        // Distant traffic: warm-white headlight streaks heading right on the upper lane,
+        // red taillight streaks heading left on the nearer lower lane. Each car keeps a
+        // constant velocity; positions wrap over a span wider than the visible screen with
+        // fade margin, so every wrap happens fully offscreen — motion stays continuous
+        // across close timestamps (no popping/teleporting between frames). Shapes are
+        // tight dashes (exp falloff, small vertical sigma) with one hot center pixel-ish
+        // punch — tiny light trails from a distance, never wide glowing pools.
+        let W = u.aspect * 2.0 + 0.9;                       // wrap width: full view + per-side fade margin
+        for (var i: f32 = 0.0; i < 7.0; i += 1.0) {
+            let hs1 = hash11(i * 4.7 + 1.3);
+            let hs2 = hash11(i * 9.1 + 6.8);
+
+            // upper lane — headlights (~4000K pale warm white), moving right
+            let spdA = mix(0.34, 0.50, hs2);                // world units per animated second
+            let xa = wrapf(hs1 * W + tM * spdA, W) - W * 0.5;
+            let sxA = mix(0.045, 0.10, hs1);                // half-length: short trail, not a pool
+            let dxa = (p.x - xa) / sxA;
+            let dya = (p.y + 0.879) / 0.010;                // thin vertical profile: a dash, not a blob
+            let coreA = exp(-3.5 * (dxa * dxa + dya * dya));
+            let hotA  = exp(-14.0 * (dxa * dxa + 2.2 * dya * dya));
+            col += vec3<f32>(1.00, 0.87, 0.62) * (coreA * 0.50 + hotA * 0.85) * (0.80 + 0.40 * hs2);
+
+            // lower lane — taillights (red-shifted), moving left on the near side
+            let spdB = mix(0.42, 0.60, hs1);
+            let xb = W * 0.5 - wrapf(hs2 * W + tM * spdB, W); // mirrored wrap; jump point stays offscreen
+            let sxB = mix(0.055, 0.12, hs2);
+            let dxb = (p.x - xb) / sxB;
+            let dyb = (p.y + 0.943) / 0.011;                // nearer lane: marginally thicker dash
+            let coreB = exp(-3.5 * (dxb * dxb + dyb * dyb));
+            let hotB  = exp(-14.0 * (dxb * dxb + 2.2 * dyb * dyb));
+            col += vec3<f32>(1.00, 0.16, 0.09) * (coreB * 0.45 + hotB * 0.80) * (0.80 + 0.40 * hs1);
+        }
+    }
 
     // bottom third settles darker and quieter so desktop icons stay readable
     col *= mix(0.58, 1.0, smoothstep(-0.95, -0.05, p.y));
