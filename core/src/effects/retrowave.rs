@@ -14,6 +14,9 @@
 //! world-lattice staircase artifacts; screen-space per-column spike triangulation that
 //! read as "needles with random lines"). All of that code is deleted; only the sky /
 //! sun / grid paths it sat between survive.
+//! v9.1 (user-feedback refinement pass): pointy summits (height noise removed — it domed
+//! the tops), full-coverage uniform-weight wireframe (sliver/LOD dropouts removed, coarser
+//! lattice so facets stay big like the refs), palette locked to electric blue + cyan ridge rim.
 
 pub const EFFECT: super::Effect = super::Effect {
     id: "retrowave",
@@ -32,7 +35,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// ---------- hashes / noise (sin-free; stable at any coordinate scale) ----------
+// ---------- hashes (sin-free; stable at any coordinate scale) ----------
 
 fn hash12(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2<f32>(0.1031, 0.1030));
@@ -40,22 +43,11 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((q.x + q.y) * q.x);
 }
 
-fn vnoise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let f2 = f * f * (3.0 - 2.0 * f);
-    let a = hash12(i);
-    let b = hash12(i + vec2<f32>(1.0, 0.0));
-    let c = hash12(i + vec2<f32>(0.0, 1.0));
-    let d = hash12(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, f2.x), mix(c, d, f2.x), f2.y);
-}
-
 // ---------- palette ----------
 
 const SKY_TOP: vec3<f32> = vec3<f32>(0.03, 0.02, 0.10);
 const GRID_PINK: vec3<f32> = vec3<f32>(1.00, 0.18, 0.62);
-const WIRE_BLUE: vec3<f32> = vec3<f32>(0.30, 0.70, 1.00);   // neon azure mountain wireframe
+const WIRE_BLUE: vec3<f32> = vec3<f32>(0.16, 0.52, 1.00);   // electric blue mountain wireframe (ref-matched)
 
 // Constant-screen-width AA grid line at integer cell boundaries.
 fn grid_line(v: f32, w: f32) -> f32 {
@@ -71,8 +63,8 @@ fn grid_line(v: f32, w: f32) -> f32 {
 // wireframe converges on the SAME vanishing point as the pink floor by construction.
 //
 // Geometry: a coarse heightfield H(X,Z) = max over stretched LINEAR cones — linear cone
-// falloff makes every ridge ray and silhouette segment STRAIGHT (pyramid peaks, never
-// needles or noise mounds), lightly modulated by low-frequency noise for facet variety.
+// falloff makes every ridge ray and silhouette segment STRAIGHT (pyramid peaks with true
+// pointy summits; NO noise modulation, which used to dome the tops into rounded humps).
 // Peaks are authored as screen-space apparent heights A at their own depth cz: world apex
 // h = CAM_H + A*mk*cz puts the tip at exactly hor + A*mk on screen — art-directed, but
 // fully 3D-consistent. The range stands on the ground plane between Z~16 and Z~60, just
@@ -94,32 +86,37 @@ fn proj(P: vec3<f32>, hor: f32) -> vec2<f32> {
 }
 
 // Peak table: xy = footprint center (X,Z), zw = footprint radii (SX,SZ).
+// HARD RULES (user-feedback pass): every apex sits exactly on a wireframe-lattice
+// vertex (X multiple of MTN_S, Z multiple of MTN_SZ) so projected wires converge INTO
+// the pyramid tip instead of stopping below it; peaks in one depth row stay >= 2 cells
+// apart so no cone merely pokes an "ear" out of its neighbour's flank near the summit;
+// edges are covered by wide-but-LOW pointed foothills, never broad domed skirts.
 const NP: u32 = 14u;
 const PKF: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
-    vec4<f32>(-72.0, 46.0, 40.0, 13.0),  // far-left mega skirt (edge-to-edge coverage)
-    vec4<f32>(-42.0, 37.0, 12.0,  9.0),
-    vec4<f32>(-28.0, 28.0,  9.0,  8.0),  // tall left pyramid (tight footprint => sharp)
-    vec4<f32>(-16.0, 34.0,  8.0,  7.0),
-    vec4<f32>( -7.0, 26.0,  7.5,  7.0),
-    vec4<f32>(  3.0, 30.0,  8.5,  8.0),  // center giant (overlaps the sun like the ref)
-    vec4<f32>( 13.0, 27.0,  7.5,  7.0),
-    vec4<f32>( 25.0, 35.0,  9.5,  8.0),
-    vec4<f32>( 39.0, 30.0, 10.0,  8.5),  // tall right pyramid
-    vec4<f32>( 70.0, 45.0, 38.0, 13.0),  // far-right mega skirt
-    vec4<f32>(-50.0, 31.0,  9.0,  8.0),
-    vec4<f32>(-21.0, 42.0, 10.0,  8.0),  // back-row fillers (depth layering => crossing ridges)
-    vec4<f32>(  8.0, 42.0,  9.5,  8.0),
-    vec4<f32>( 33.0, 44.0, 10.0,  8.0)
+    vec4<f32>(-27.0, 25.5,  9.0, 7.0),   // front row (z = 5 cells): tall left pyramid
+    vec4<f32>(-13.5, 25.5,  7.5, 7.0),
+    vec4<f32>(   0.0, 25.5, 8.5, 7.5),   // center giant (overlaps the sun like the ref)
+    vec4<f32>( 13.5, 25.5,  7.5, 7.0),
+    vec4<f32>( 36.0, 25.5, 10.0, 8.0),   // tall right pyramid
+    vec4<f32>(-54.0, 30.6,  9.0, 8.0),   // mid row (z = 6 cells)
+    vec4<f32>(-22.5, 30.6,  8.0, 7.0),   // fills the saddle of the left cluster
+    vec4<f32>( 27.0, 30.6,  9.5, 8.0),   // fills the right cluster's saddle
+    vec4<f32>(-72.0, 40.8, 16.0, 9.0),   // back row (z = 8 cells): low wide edge foothill
+    vec4<f32>(-49.5, 40.8, 10.0, 8.0),   // back fillers => crossing ridges between fronts
+    vec4<f32>(-22.5, 40.8, 10.0, 8.0),
+    vec4<f32>(   4.5, 40.8, 9.5, 8.0),
+    vec4<f32>( 31.5, 40.8, 10.0, 8.0),
+    vec4<f32>( 63.0, 40.8, 16.0, 9.0)    // right edge foothill
 );
 // Per-peak apparent apex height A above the horizon (screen-space art direction).
 const PKA: array<vec4<f32>, NP> = array<vec4<f32>, NP>(
-    vec4<f32>(0.17, 0.0, 0.0, 0.0), vec4<f32>(0.30, 0.0, 0.0, 0.0),
-    vec4<f32>(0.55, 0.0, 0.0, 0.0), vec4<f32>(0.34, 0.0, 0.0, 0.0),
-    vec4<f32>(0.47, 0.0, 0.0, 0.0), vec4<f32>(0.58, 0.0, 0.0, 0.0),
-    vec4<f32>(0.44, 0.0, 0.0, 0.0), vec4<f32>(0.38, 0.0, 0.0, 0.0),
-    vec4<f32>(0.50, 0.0, 0.0, 0.0), vec4<f32>(0.17, 0.0, 0.0, 0.0),
-    vec4<f32>(0.20, 0.0, 0.0, 0.0), vec4<f32>(0.24, 0.0, 0.0, 0.0),
-    vec4<f32>(0.26, 0.0, 0.0, 0.0), vec4<f32>(0.22, 0.0, 0.0, 0.0)
+    vec4<f32>(0.55, 0.0, 0.0, 0.0), vec4<f32>(0.47, 0.0, 0.0, 0.0),
+    vec4<f32>(0.58, 0.0, 0.0, 0.0), vec4<f32>(0.44, 0.0, 0.0, 0.0),
+    vec4<f32>(0.50, 0.0, 0.0, 0.0), vec4<f32>(0.30, 0.0, 0.0, 0.0),
+    vec4<f32>(0.34, 0.0, 0.0, 0.0), vec4<f32>(0.38, 0.0, 0.0, 0.0),
+    vec4<f32>(0.20, 0.0, 0.0, 0.0), vec4<f32>(0.26, 0.0, 0.0, 0.0),
+    vec4<f32>(0.24, 0.0, 0.0, 0.0), vec4<f32>(0.26, 0.0, 0.0, 0.0),
+    vec4<f32>(0.22, 0.0, 0.0, 0.0), vec4<f32>(0.20, 0.0, 0.0, 0.0)
 );
 
 // Terrain height at world (X,Z): max of linear cones + gentle low-frequency modulation.
@@ -133,19 +130,19 @@ fn terrain_h(xz: vec2<f32>, mk: f32) -> f32 {
         let apex = CAM_H + PKA[k].x * mk * f.y;   // world height of this peak's tip
         h = max(h, apex * max(0.0, 1.0 - r));     // LINEAR falloff => straight ridge rays
     }
-    // Low-frequency modulation only: breaks perfect cones into facets without rounding
-    // ridges or turning the silhouette into noise bumps. Kept subtle — the refs' faces
-    // are crisp planar facets, not lumpy domes.
-    let n = vnoise(xz * 0.17 + vec2<f32>(3.7, 9.1)) - 0.5;
-    h *= 1.0 + 0.20 * n;
-    h += 0.16 * (vnoise(xz * 0.55) - 0.5) * clamp(h * 0.5, 0.0, 1.0);
+    // NO height noise here (removed after user review): any additive/multiplicative
+    // bump near an apex domes the summit and curves the ridge rays into rounded humps.
+    // Pure linear cones give exact pyramid tips and dead-straight silhouettes; facet
+    // variety comes from the wireframe lattice + per-face fill hashes below instead.
     return max(h, 0.0);
 }
 
 // Wireframe lattice: regular XZ grid over the whole band; MTN_SZ > MTN_S gives the
 // refs' horizontally-elongated triangles. Cell lookup is exact O(1) (no vertex jitter).
-const MTN_S: f32 = 2.7;
-const MTN_SZ: f32 = 4.1;
+// Cells are LARGE-ish but not coarse (refs show a dense web of mid-size facets on every
+// face): too fine a lattice projected sub-pixel faces whose wires degraded into dashes.
+const MTN_S: f32 = 4.5;
+const MTN_SZ: f32 = 5.1;
 
 fn lat_v(i: f32, j: f32, mk: f32) -> vec3<f32> {
     let x = i * MTN_S;
@@ -291,44 +288,48 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 if (fx + fz > 1.0) { t0 = vb; t1 = vc; t2 = vd; } // tri B-C-D
             }
 
-            // Flat face fill: near-black, sparse dark-teal facets like the refs — a pure
-            // per-face constant (hash of cell), never a gradient.
+            // Flat face fill: near-black with only RARE faint blue-teal facets — refs are
+            // predominantly pure black; a strict per-face constant (hash of cell).
             let fh = hash12(vec2<f32>(i0 * 1.73 + dg * 13.7, j0 * 2.31 + 9.7));
             mtn_col = vec3<f32>(0.004, 0.005, 0.013);
-            if (fh > 0.86) { mtn_col += vec3<f32>(0.007, 0.062, 0.078); }
+            if (fh > 0.92) { mtn_col += vec3<f32>(0.004, 0.038, 0.052); }
 
             // Wireframe: project the triangle's real vertices with the SHARED camera and
             // measure point-to-segment distance in screen space => constant-width AA lines
-            // that converge exactly like the floor grid (they ARE mesh edges). Thin crisp
-            // azure core + tight restrained glow — refs read saturated blue on black.
+            // that converge exactly like the floor grid (they ARE mesh edges). ALL three
+            // edges always draw at FULL brightness — no area/LOD dropouts (user rejected
+            // wires that thin to hairlines or terminate mid-face); only genuinely
+            // sub-pixel slivers get a minimal-area fade as anti-aliasing insurance.
             let pa = proj(t0, hor);
             let pb = proj(t1, hor);
             let pc = proj(t2, hor);
             let dmin = min(min(seg_d(q, pa, pb), seg_d(q, pb, pc)), seg_d(q, pc, pa));
-            // Sliver guard: faces crushed to a few px by perspective (far foothills) would
-            // degenererate into disconnected dashes — fade their wires out with screen area.
             let e1 = pb - pa;
             let e2 = pc - pa;
             let tri_px = abs(e1.x * e2.y - e1.y * e2.x) * 0.5 * ppu * ppu;
-            let wire_fade = smoothstep(20.0, 34.0, tri_px);
+            let wire_fade = smoothstep(3.0, 9.0, tri_px);
+            // Uniform weight: fixed px half-width floor everywhere (never shrinks with
+            // perspective), fwidth AA that preserves edge intensity instead of thinning it.
             let d_px = dmin * ppu;
-            let r_px = max(1.05, u.resolution.y * 0.0012);   // core half-width in px
-            let aa = max(fwidth(d_px), 0.30);
+            let r_px = max(1.35, u.resolution.y * 0.0016);   // core half-width px (>= ~2.7px @1080p)
+            let aa = max(fwidth(d_px), 0.35);
             let core = 1.0 - smoothstep(r_px - aa, r_px + aa, d_px);
-            let glow = exp(-d_px * d_px / (r_px * r_px * 9.0)) * 0.30;
-            // LOD: where the projected line changes faster than a pixel can resolve it
-            // (crushed far rows), fade the wire out instead of smearing gray dashes.
-            let lod = clamp(1.8 / aa, 0.0, 1.0);
-            mtn_col += WIRE_BLUE * (core * 1.05 + glow * 0.42) * wire_fade * lod;
+            let glow = exp(-d_px * d_px / (r_px * r_px * 6.0)) * 0.28;
+            // Clamp the total so overlapping wires saturate to pure electric blue rather
+            // than accumulating toward white at junctions (user: refs read saturated blue).
+            let wi = min(core * 1.15 + glow, 1.0) * wire_fade;
+            mtn_col += WIRE_BLUE * wi;
         }
 
         // Composite the opaque range over sky/stars/sun (mountains occlude everything).
         col = mix(col, mtn_col, mtn_a);
 
-        // Bright blue glow bleeding off the silhouette ridge into the sky (refs' bloom),
-        // from the same gmax clearance metric — it also hides residual edge stair.
+        // Crisp bright rim right along the silhouette ridge against the sky, with a subtle
+        // CYAN accent tint (ref: peaks get an electric outline where they meet the sky).
+        // Tight falloffs only — the old wide halo made summit tips read as rounded blobs.
         let d_out = max(-gmax, 0.0) * ppu;            // px above the surface
-        col += WIRE_BLUE * (exp(-d_out / 2.2) * 0.34 + exp(-d_out / 9.0) * 0.13)
+        let rim = mix(WIRE_BLUE, vec3<f32>(0.45, 0.95, 1.0), 0.40);
+        col += rim * (exp(-d_out / 1.6) * 0.42 + exp(-d_out / 6.0) * 0.10)
              * (1.0 - mtn_a);
 
         // Cyan glow line right where the range meets the grid (refs show a blue base line).
