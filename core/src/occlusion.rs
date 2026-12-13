@@ -95,10 +95,24 @@ pub struct HyprlandDetector {
 
 impl HyprlandDetector {
     /// Try to create the detector. Returns None if this isn't Hyprland or the
-    /// IPC socket can't be reached.
+    /// IPC socket can't be reached. The instance signature comes from
+    /// `HYPRLAND_INSTANCE_SIGNATURE` when set; under service managers that don't
+    /// inherit session env (systemd user units) it falls back to scanning
+    /// `$XDG_RUNTIME_DIR/hypr/` for a live instance dir ([`crate::sessionenv`]).
     pub fn new(policy: OcclusionPolicy) -> Option<Self> {
-        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
         let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/100".into());
+        // Env first, discovery second; the log fires at most once per process.
+        static DISCOVERY_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let sig = match std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+            Ok(s) if !s.is_empty() => s,
+            _ => {
+                let s = crate::sessionenv::discover_hyprland_signature(std::path::Path::new(&runtime))?;
+                if !DISCOVERY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::logln!("[blackwall] hyprland IPC via auto-discovery (HYPRLAND_INSTANCE_SIGNATURE not set)");
+                }
+                s
+            }
+        };
         let socket_path = format!("{runtime}/hypr/{sig}/.socket2.sock");
 
         let (tx, rx) = mpsc::channel::<CoveredSnapshot>();

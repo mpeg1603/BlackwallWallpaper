@@ -58,12 +58,13 @@ EXAMPLES:
         "outputs",
         r#"blackwall outputs — list connected Wayland outputs
 
-Prints one line per wl_output global:  <NAME><TAB><WIDTH>x<HEIGHT>  in physical pixels.
+Prints one line per wl_output global:  <NAME><TAB><WIDTH>x<HEIGHT>[ ~REFRESH]  in physical pixels;
+the refresh (e.g. ~99.94Hz) appears only when the compositor reports a current mode.
 These names are what `--output` takes everywhere else in the CLI.
 
 EXAMPLES:
     blackwall outputs
-    # DP-3       2560x1440
+    # DP-3       2560x1440 ~59.94Hz
     # HDMI-A-1   1920x1080"#
     ),
     (
@@ -384,9 +385,12 @@ fn main() {
     match cmd.as_str() {
         "list" => cmd_list(),
         "outputs" => {
-            match blackwall_core::sinks::wayland::list_outputs() {
+            match blackwall_core::sinks::wayland::list_outputs_detailed() {
                 Ok(v) if v.is_empty() => println!("(no wl_output globals found)"),
-                Ok(v) => for (name, w, h) in &v { println!("{name}\t{w}x{h}") },
+                Ok(v) => for o in &v {
+                    let hz = o.refresh_mhz.map(|m| format!(" ~{}Hz", blackwall_core::sinks::wayland::format_refresh_hz(m))).unwrap_or_default();
+                    println!("{}\t{}x{}{hz}", o.name, o.width, o.height);
+                },
                 Err(e) => { eprintln!("failed: {e}"); std::process::exit(1); }
             }
         }

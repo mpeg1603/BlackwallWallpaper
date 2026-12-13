@@ -27,6 +27,7 @@ pub mod engine;
 #[cfg(target_os = "linux")]
 pub mod images;
 pub mod occlusion;
+pub mod sessionenv;
 pub mod sinks;
 
 #[cfg(target_os = "linux")]

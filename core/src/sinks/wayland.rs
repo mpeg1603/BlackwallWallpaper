@@ -94,11 +94,42 @@ pub struct RunConfig {
     pub params: Vec<f32>,
 }
 
+/// Connect to the compositor's Wayland socket. Env first (the standard
+/// `WAYLAND_SOCKET`/`WAYLAND_DISPLAY` path via [`Connection::connect_to_env`]);
+/// if that fails — e.g. a systemd user unit inherits neither var — fall back to
+/// scanning `$XDG_RUNTIME_DIR` for a live `wayland-<n>` socket and connect by
+/// path directly (value passed through, no global env mutation). The fallback
+/// logs once per process, tersely.
+fn connect_wayland() -> Result<Connection, EngineError> {
+    if let Ok(conn) = Connection::connect_to_env() {
+        return Ok(conn);
+    }
+
+    static FALLBACK_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    let Some(rt) = runtime else {
+        return Err(EngineError("wayland connect failed: no WAYLAND_DISPLAY and no XDG_RUNTIME_DIR".into()));
+    };
+    let display = crate::sessionenv::discover_wayland_display(&rt).ok_or_else(|| {
+        EngineError(format!("wayland connect failed (no live wayland-* socket under {})", rt.display()))
+    })?;
+    if !FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::logln!("[blackwall] connecting to '{display}' via auto-discovery (WAYLAND_DISPLAY not usable)");
+    }
+    let stream = std::os::unix::net::UnixStream::connect(rt.join(&display))
+        .map_err(|e| EngineError(format!("wayland connect failed ({display}): {e}")))?;
+    Connection::from_socket(stream).map_err(|e| EngineError(format!("wayland connect failed: {e}")))
+}
+
 /// One discovered display output.
 struct OutputInfo {
     name: String,
     width: u32,
     height: u32,
+    /// Refresh of the compositor's CURRENT wl_output mode in millihertz (99_940 =
+    /// 99.94 Hz), when reported during enumeration. Purely informational — no
+    /// pacing reads this; None simply omits it from logs/listings.
+    refresh_mhz: Option<u32>,
     #[allow(dead_code)]
     proxy: wayland_client::protocol::wl_output::WlOutput,
 }
@@ -152,11 +183,33 @@ impl Dispatch<wl_output::WlOutput, usize> for AppState {
         _: &QueueHandle<Self>,
     ) {
         use wl_output::Event;
-        if let Event::Name { name, .. } = event {
-            if let Some(o) = state.outputs.get_mut(*idx) {
-                o.name = name;
+        match event {
+            Event::Name { name, .. } => {
+                if let Some(o) = state.outputs.get_mut(*idx) {
+                    o.name = name;
+                }
             }
+            // Record the refresh rate when the compositor marks a mode CURRENT (bit 0).
+            // Logging-only input: whatever we miss stays None and is simply omitted.
+            // (`flags` arrives as WEnum<Mode> — bitflags-typed; `.into()` unwraps it to
+            // raw bits, Unknown values included.)
+            Event::Mode { flags, refresh, .. } => {
+                if let (Some(o), Some(mhz)) = (state.outputs.get_mut(*idx), current_mode_refresh(flags.into(), refresh)) {
+                    o.refresh_mhz = Some(mhz);
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// PURE extraction of a wl_output `mode` event's refresh rate: only the CURRENT
+/// mode (flags bit 0) with a sane positive rate counts; everything else None.
+fn current_mode_refresh(flags: u32, refresh: i32) -> Option<u32> {
+    if flags & 1 != 0 && refresh > 0 {
+        Some(refresh as u32)
+    } else {
+        None
     }
 }
 
@@ -226,7 +279,7 @@ fn enumerate_outputs(
                 n_wl += 1;
                 let idx = state.outputs.len();
                 let proxy: wl_output::WlOutput = globals.registry().bind(g.name, g.version, &qh, idx);
-                state.outputs.push(OutputInfo { name: String::new(), width: 0, height: 0, proxy });
+                state.outputs.push(OutputInfo { name: String::new(), width: 0, height: 0, refresh_mhz: None, proxy });
             }
         }
         if std::env::var("BLACKWALL_DEBUG").is_ok() {
@@ -259,11 +312,33 @@ fn enumerate_outputs(
     }
 }
 
-/// Quick standalone connection that lists the display's outputs. Used by the
-/// TUI to populate its monitor picker without disturbing a running wallpaper.
-pub fn list_outputs() -> Result<Vec<(String, u32, u32)>, EngineError> {
-    let conn = Connection::connect_to_env()
-        .map_err(|e| EngineError(format!("wayland connect failed: {e}")))?;
+/// One discovered display output with optional refresh detail (see
+/// [`list_outputs_detailed`]). The tuple shape of [`list_outputs`] stays as-is
+/// for existing callers.
+#[derive(Debug, Clone)]
+pub struct OutputDesc {
+    /// Output name as the compositor reports it (`DP-3`, `HDMI-A-1`, ...).
+    pub name: String,
+    /// Logical width in surface pixels.
+    pub width: u32,
+    /// Logical height in surface pixels.
+    pub height: u32,
+    /// Refresh of the current mode in millihertz (99_940 = 99.94 Hz) when the
+    /// compositor reported one during enumeration; None = unknown/omitted.
+    /// Informational only — nothing paces on it.
+    pub refresh_mhz: Option<u32>,
+}
+
+/// Format a millihertz refresh as plain Hz without trailing zeros ("59.94", "60").
+pub fn format_refresh_hz(mhz: u32) -> String {
+    format!("{}", mhz as f64 / 1000.0) // Display for f64 is shortest-roundtrip
+}
+
+/// Like [`list_outputs`] but also carries each output's current-mode refresh
+/// when known (see [`OutputDesc::refresh_mhz`]). Used by the daemon startup log
+/// and `blackwall outputs`.
+pub fn list_outputs_detailed() -> Result<Vec<OutputDesc>, EngineError> {
+    let conn = connect_wayland()?;
     let (globals, mut queue) = registry_queue_init::<AppState>(&conn)
         .map_err(|e| EngineError(format!("registry init failed: {e}")))?;
     let mut state = AppState::default();
@@ -272,8 +347,14 @@ pub fn list_outputs() -> Result<Vec<(String, u32, u32)>, EngineError> {
         .outputs
         .iter()
         .filter(|o| !o.name.is_empty())
-        .map(|o| (o.name.clone(), o.width, o.height))
+        .map(|o| OutputDesc { name: o.name.clone(), width: o.width, height: o.height, refresh_mhz: o.refresh_mhz })
         .collect())
+}
+
+/// Quick standalone connection that lists the display's outputs. Used by the
+/// TUI to populate its monitor picker without disturbing a running wallpaper.
+pub fn list_outputs() -> Result<Vec<(String, u32, u32)>, EngineError> {
+    Ok(list_outputs_detailed()?.into_iter().map(|o| (o.name, o.width, o.height)).collect())
 }
 
 /// Wrapper giving wgpu raw C handles to our wl_surface / wl_display.
@@ -341,8 +422,7 @@ impl WaylandSink {
     /// Connect, enumerate outputs, bind globals and attach the first
     /// layer surface on `output_name` (None = compositor's choice).
     pub fn new(output_name: Option<&str>) -> Result<Self, EngineError> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| EngineError(format!("wayland connect failed: {e}")))?;
+        let conn = connect_wayland()?;
 
         let (globals, mut queue) = registry_queue_init::<AppState>(&conn)
             .map_err(|e| EngineError(format!("registry init failed: {e}")))?;
@@ -1178,4 +1258,43 @@ pub fn run(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the CURRENT-flagged mode with a positive rate yields a refresh.
+    #[test]
+    fn current_mode_refresh_extracts_only_current_positive() {
+        // bit 0 = current (wl_output "mode" flags): set + sane => Some.
+        assert_eq!(current_mode_refresh(0b11, 99_940), Some(99_940)); // current|preferred
+        assert_eq!(current_mode_refresh(0b01, 60_000), Some(60_000));
+        // Not current (preferred-only / legacy modes): ignored.
+        assert_eq!(current_mode_refresh(0b10, 59_940), None);
+        assert_eq!(current_mode_refresh(0b00, 59_940), None);
+        // Current but nonsensical rate: ignored (negative/zero mHz is not a mode).
+        assert_eq!(current_mode_refresh(0b01, 0), None);
+        assert_eq!(current_mode_refresh(0b01, -1), None);
+    }
+
+    /// Startup-log/listing formatting: no trailing zeros, plain Hz.
+    #[test]
+    fn refresh_formats_without_trailing_zeros() {
+        assert_eq!(format_refresh_hz(99_940), "99.94");
+        assert_eq!(format_refresh_hz(59_940), "59.94");
+        assert_eq!(format_refresh_hz(60_000), "60");
+        assert_eq!(format_refresh_hz(143_986), "143.986");
+    }
+
+    /// The session-env fallback must never panic on a bogus runtime dir (missing
+    /// path, unreadable): discovery returns None and the connect error stays an
+    /// EngineError — exercised here without any compositor by pointing at a
+    /// non-existent runtime tree via a pure helper call.
+    #[test]
+    fn discovery_on_missing_runtime_dir_is_none() {
+        let bogus = std::path::Path::new("/nonexistent-blackwall-test-runtime");
+        assert!(crate::sessionenv::discover_wayland_display(bogus).is_none());
+        assert!(crate::sessionenv::discover_hyprland_signature(bogus).is_none());
+    }
 }

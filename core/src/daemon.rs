@@ -7,7 +7,8 @@
 //! `state.toml`, so restarts restore the desktop exactly as it was.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::io::{BufRead, BufReader, Write};
@@ -129,6 +130,67 @@ fn epoch_idx(len: usize) -> usize {
     (s as usize) % len.max(1)
 }
 
+// ---------------------------- single-instance guard ---------------------------
+
+/// Marker prefix of the lock-busy [`EngineError`]: distinguishes the EXPECTED
+/// double-start outcome from real daemon startup failures (and is what `run()`'s
+/// hint logging keys on).
+const LOCK_BUSY: &str = "another blackwall instance already holds the daemon lock";
+
+/// Instance-lock path: `$XDG_RUNTIME_DIR/blackwall/daemon.lock`, with the same
+/// temp-dir fallback [`crate::config::socket_path`] uses when the runtime dir is
+/// unset. The flock (not this file's existence) is what matters — stale files are
+/// harmless and never removed here.
+fn daemon_lock_path() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    runtime.join("blackwall").join("daemon.lock")
+}
+
+/// Acquire an exclusive, non-blocking `flock(2)` on `path`, creating parent
+/// directories with mode 0700. The returned [`File`] holds the lock for as long
+/// as it lives (or until process exit — a crashed daemon's fds close and the
+/// kernel drops the lock automatically), so callers must keep the binding alive
+/// while they claim to be THE instance; dropping it releases immediately.
+fn acquire_lock_at(path: &Path) -> Result<File, EngineError> {
+    use std::os::fd::AsRawFd;
+
+    if let Some(dir) = path.parent() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir)
+            .map_err(|e| EngineError(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false) // lock file contents are never read/written — keep any stale bytes alone
+        .open(path)
+        .map_err(|e| EngineError(format!("cannot open lock {}: {e}", path.display())))?;
+    // SAFETY: `file` owns a valid fd for the duration of the call and flock(2)
+    // operates purely on it — no userspace memory is touched through the fd.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.kind() == std::io::ErrorKind::WouldBlock {
+            EngineError(format!("{LOCK_BUSY} — is `blackwall daemon` already running?"))
+        } else {
+            EngineError(format!("cannot lock {}: {err}", path.display()))
+        });
+    }
+    Ok(file)
+}
+
+/// The process-wide wrapper around [`acquire_lock_at`] (path from
+/// [`daemon_lock_path`]). Separated so the refusal logic is unit-testable
+/// against a scratch tree without touching the real `$XDG_RUNTIME_DIR`.
+fn acquire_daemon_lock() -> Result<File, EngineError> {
+    acquire_lock_at(&daemon_lock_path())
+}
+
 /// Daemon options (CLI flags). Config-file values are layered underneath by
 /// [`resolve_occlusion`] when a flag is absent.
 #[derive(Default)]
@@ -194,7 +256,28 @@ pub fn resolve_occlusion(no_pause_flag: bool, cli_keep_for: Option<Vec<String>>,
 /// Start the daemon in the foreground: enumerate outputs, spawn one worker
 /// per output (restoring persisted assignments), then serve the socket until
 /// killed (Ctrl-C / SIGTERM). Never returns under normal operation.
+///
+/// Starts with an exclusive `flock` on `<XDG_RUNTIME_DIR>/blackwall/daemon.lock`,
+/// so a second start exits cleanly (with a hint) while the first keeps serving —
+/// this makes `exec-once = blackwall daemon` and an opt-in systemd user unit safe
+/// to configure TOGETHER: whichever starts first wins, the other is a no-op
+/// instead of fighting over the control socket.
 pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
+    // ---- Single-instance guard: claim the instance BEFORE touching anything. --
+    // The File binding must stay alive for the whole serve loop (it IS the lock);
+    // every early-return Err path below drops it, so a failed startup never wedges
+    // later ones. Lock-busy is the expected double-start outcome — log and bail.
+    let _daemon_lock = acquire_daemon_lock().map_err(|e| {
+        if e.0.starts_with(LOCK_BUSY) {
+            crate::logln!("[blackwall] another instance holds the daemon lock — exiting");
+            crate::logln!(
+                "[blackwall] check `systemctl --user status blackwall` or your exec-once line; \
+                 keeping both configured is fine (first start keeps serving, this one exits)"
+            );
+        }
+        e
+    })?;
+
     let cfg = Config::load();
     Config::ensure_written().map_err(|e| EngineError(format!("config write failed: {e}")))?;
 
@@ -204,17 +287,17 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     crate::logln!("[blackwall] {}", occlusion.describe());
 
     let ctx = Arc::new(GpuContext::new()?);
-    let outputs = crate::sinks::wayland::list_outputs()?;
+    let outputs = crate::sinks::wayland::list_outputs_detailed()?;
     if outputs.is_empty() {
         return Err(EngineError("no wl_output globals found".into()));
     }
 
     // Restore persisted assignments (fall back to the configured default).
     let mut state = StateMap::load();
-    for (name, _, _) in &outputs {
-        if !state.contains_key(name) {
+    for o in &outputs {
+        if !state.contains_key(&o.name) {
             state.insert(
-                name.clone(),
+                o.name.clone(),
                 Assignment::Effect { id: cfg.default_effect.clone(), params: None },
             );
         }
@@ -226,7 +309,8 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     let pause_states: PauseStates = Arc::new(Mutex::new(HashMap::new()));
 
     let mut workers: WorkerMap = HashMap::new();
-    for (name, w, h) in &outputs {
+    for output in &outputs {
+        let (name, w, h) = (&output.name, output.width, output.height);
         let assignment = state.get(name).cloned().unwrap_or_default();
 
         // Folder assignments boot on their first image; the rotation thread is
@@ -320,7 +404,13 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
                 Err(e) => crate::logln!("[blackwall] worker '{name2}' failed: {e}"),
             }
         });
-        crate::logln!("[blackwall] worker '{name}' started ({w}x{h}, {desc})");
+        // Refresh suffix when the compositor reported a current mode: informational
+        // only (nothing paces on it); omitted entirely when unknown.
+        let hz = output
+            .refresh_mhz
+            .map(|m| format!(", ~{}Hz", crate::sinks::wayland::format_refresh_hz(m)))
+            .unwrap_or_default();
+        crate::logln!("[blackwall] worker '{name}' started ({w}x{h}{hz}, {desc})");
     }
 
     if workers.is_empty() {
@@ -857,6 +947,65 @@ mod tests {
         for (_, rx) in &rxs {
             assert!(matches!(rx.try_recv(), Err(_)), "no LiveCmd may reach workers on error");
         }
+    }
+
+    // ------------------------------ instance lock --------------------------------
+
+    /// Scratch dir under the system temp dir, unique per test (tests run in
+    /// parallel); removed on drop. Exercises [`acquire_lock_at`] directly so the
+    /// refusal logic is covered without touching the real `$XDG_RUNTIME_DIR`
+    /// (where a live daemon may hold the very lock).
+    struct LockScratch(std::path::PathBuf);
+    impl LockScratch {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!("blackwall-daemon-lock-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for LockScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The whole point of the guard: first acquire wins, a second non-blocking
+    /// flock on the same path is refused with the LOCK_BUSY marker (which `run()`'s
+    /// hint logging keys on), and dropping the File releases it — mirroring both
+    /// "daemon still running" and "crashed daemon's fds got closed by the kernel".
+    #[test]
+    fn lock_guard_refuses_second_holder_and_releases_on_drop() {
+        let s = LockScratch::new("refuse");
+        // Nested "blackwall/daemon.lock": parent creation (mode 0700) is exercised too.
+        let path = s.0.join("blackwall").join("daemon.lock");
+
+        use std::os::unix::fs::PermissionsExt;
+        let first = acquire_lock_at(&path).expect("first acquire must succeed on a free lock");
+        assert!(path.is_file(), "lock file must exist after acquire");
+        let dir_mode = std::fs::metadata(s.0.join("blackwall")).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o077, 0, "runtime lock dir must not be group/world accessible (got {dir_mode:o})");
+
+        // Second acquire from the SAME process: flock locks are per open-file-
+        // description, so this correctly behaves like a second daemon process.
+        let refused = acquire_lock_at(&path).expect_err("flock must refuse while held");
+        assert!(refused.0.starts_with(LOCK_BUSY), "busy error must carry the marker, got: {}", refused.0);
+
+        // Holder gone (clean exit OR crash => fd closed) => lock is free again.
+        drop(first);
+        assert!(acquire_lock_at(&path).is_ok(), "dropping the File must release flock");
+    }
+
+    /// A lock path whose parent cannot be created yields a descriptive Setup-style
+    /// error (NOT the busy marker): real failures stay distinguishable from double-starts.
+    #[test]
+    fn lock_setup_failure_is_not_reported_as_busy() {
+        let s = LockScratch::new("setup-fail");
+        std::fs::write(s.0.join("blocked"), b"not a dir").unwrap();
+        // Parent component is a regular file => DirBuilder recursion fails there.
+        let err = acquire_lock_at(&s.0.join("blocked").join("daemon.lock")).expect_err("must fail");
+        assert!(!err.0.starts_with(LOCK_BUSY), "setup errors must not masquerade as busy: {}", err.0);
     }
 }
 
