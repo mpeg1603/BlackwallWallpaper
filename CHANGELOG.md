@@ -3,7 +3,9 @@
 Notable changes per release, derived from `git log` between tags; dates come from the git
 tags themselves. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased] (targeting v0.9.3)
+## Unreleased
+
+## v0.9.3 — 2026-12-13
 
 ### Added
 

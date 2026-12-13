@@ -1,6 +1,6 @@
 # Maintainer: mpeg1603
 pkgname=blackwall
-pkgver=0.9.2
+pkgver=0.9.3
 pkgrel=1
 pkgdesc="Wayland live wallpaper utility: GPU effects + image wallpapers with per-monitor daemon control"
 arch=('x86_64')
