@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blackwall-core",
  "crossterm",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "gif",
  "image",
