@@ -90,11 +90,68 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Bake pass 2 body: crest-captured wireframe-lattice vertex heights — EXACTLY the
-/// values the original runtime patch computed per pixel (surface sample + max over
-/// the four half-cell neighbours), evaluated once per lattice vertex instead of
-/// ~140 analytic evaluations per fragment.
+/// Bake pass 2 body: crest-captured wireframe-lattice vertex heights (.r — EXACTLY the
+/// values the original runtime patch computed per pixel) PLUS per-edge occlusion
+/// thresholds (.g = row edge V(k,m)->V(k+1,m), .b = column edge V(k,m)->V(k,m+1)).
+///
+/// The threshold algebra: seg_hidden tests, for interior sight-line depths uu,
+///     mk * f_k  >  CAM_H + uu*s + 0.015      with  s = (W.y - CAM_H)/W.z,
+/// where W is the edge midpoint and — because retrowave's heightfield factors exactly
+/// as terrain_h = mk * f(xz) with static geometry per lattice edge — W.y = mk*vbar
+/// (vbar = mean of the two endpoint crest heights). Rearranged (exact in reals):
+///     mk * A_k > B_k,   A_k = f_k - vbar*uu/W.z,   B_k = CAM_H*(1 - uu/W.z) + 0.015
+/// so the edge is hidden iff mk exceeds T_k = B_k/A_k for some sample with A_k > 0:
+/// one per-edge scalar tau (min over k), and a single runtime compare `mk > tau`
+/// replaces up to five scattered bilinear probe fetches. f_k uses the SAME baked-terra
+/// bilinear values the runtime probes sampled before, so inputs are unchanged; only
+/// float association order differs from the original per-sample comparison.
 const BAKE_VCREST_MAIN: &str = r#"
+const RW_CAM_H: f32 = 0.42;   // mirrors CAM_H in the runtime section (bake unit has no access to it)
+
+// Same manual bilinear terra_at math as the runtime sampler, reading pass-1's output
+// through binding 1 — keeps probe inputs bit-comparable with the pre-tau runtime probes.
+fn terra_probe(x: f32, z: f32) -> f32 {
+    let w = f32(bm.terra_w);
+    let h = f32(bm.terra_h);
+    let fx = clamp((x - bm.terra_x0) * (bm.terra_ux * w) - 0.5, 0.0, w - 1.0);
+    let fz = clamp((z - bm.terra_z0) * (bm.terra_uz * h) - 0.5, 0.0, h - 1.0);
+    let i0 = i32(fx);
+    let j0 = i32(fz);
+    let ax = fx - f32(i0);
+    let az = fz - f32(j0);
+    let i1 = min(i0 + 1, i32(bm.terra_w) - 1);
+    let j1 = min(j0 + 1, i32(bm.terra_h) - 1);
+    let t00 = textureLoad(terra_src, vec2<i32>(i0, j0), 0).r;
+    let t10 = textureLoad(terra_src, vec2<i32>(i1, j0), 0).r;
+    let t01 = textureLoad(terra_src, vec2<i32>(i0, j1), 0).r;
+    let t11 = textureLoad(terra_src, vec2<i32>(i1, j1), 0).r;
+    return mix(mix(t00, t10, ax), mix(t01, t11, ax), az);
+}
+
+// Crest-captured unit height at an arbitrary lattice point (same tap order as .r below).
+fn crest_at(xx: f32, zz: f32) -> f32 {
+    var hh = terrain_h(vec2<f32>(xx, zz), 1.0);
+    hh = max(hh, terrain_h(vec2<f32>(xx + MTN_S * 0.5, zz), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx - MTN_S * 0.5, zz), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx, zz + MTN_SZ * 0.5), 1.0));
+    hh = max(hh, terrain_h(vec2<f32>(xx, zz - MTN_SZ * 0.5), 1.0));
+    return hh;
+}
+
+// Occlusion threshold for the edge whose midpoint sight-line runs from the eye to
+// (wx, wz) with endpoint-crest mean vbar (see header comment for the derivation).
+fn edge_tau(wx: f32, wz: f32, vbar: f32) -> f32 {
+    var best = 1e30;
+    for (var k = 0; k < 5; k++) {
+        let uu = wz * (f32(k) + 0.9) / 6.4;   // same expression order as the runtime probe had
+        if (uu <= MTN_ZNEAR) { continue; }
+        let a = terra_probe(uu * wx / wz, uu) - vbar * (uu / wz);
+        let b = RW_CAM_H * (1.0 - uu / wz) + 0.015;
+        if (a > 0.0) { best = min(best, b / a); }
+    }
+    return best;
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // frag.xy runs over integer texel corners; truncation of (index+0.5-ish) = index.
@@ -107,7 +164,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     hh = max(hh, terrain_h(vec2<f32>(xx - MTN_S * 0.5, zz), 1.0));
     hh = max(hh, terrain_h(vec2<f32>(xx, zz + MTN_SZ * 0.5), 1.0));
     hh = max(hh, terrain_h(vec2<f32>(xx, zz - MTN_SZ * 0.5), 1.0));
-    return vec4<f32>(hh, 0.0, 0.0, 1.0);
+    // Per-edge occlusion thresholds anchored at THIS vertex: row edge to (k+1,m) and
+    // column edge to (k,m+1). Midpoint W and endpoint-crest mean follow the runtime's
+    // exact geometry; crest heights are the same analytic unit-scale values as .r.
+    let hxp = crest_at(xx + MTN_S, zz);          // crest of vertex (k+1, m)
+    let hzp = crest_at(xx, zz + MTN_SZ);         // crest of vertex (k,   m+1)
+    let tau_r = edge_tau(xx + MTN_S * 0.5, zz, (hh + hxp) * 0.5);
+    let tau_c = edge_tau(xx, zz + MTN_SZ * 0.5, (hh + hzp) * 0.5);
+    return vec4<f32>(hh, tau_r, tau_c, 1.0);
 }
 "#;
 
@@ -277,18 +341,16 @@ pub fn build_gpu_res(ctx: &GpuContext) -> Result<EffectRes, EngineError> {
     let mut encoder = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    for (label, main_src, tex) in [
-        ("retrowave-bake-terra", BAKE_TERRA_MAIN, &terra_tex),
-        ("retrowave-bake-vcrest", BAKE_VCREST_MAIN, &vcrest_tex),
-    ] {
-        let src = bake_shader(main_src)?;
+    // ---- Pass 1: terra heightfield (binding 0 = BakeMap only) ----
+    {
+        let src = bake_shader(BAKE_TERRA_MAIN)?;
         let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let fs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
+            label: Some("retrowave-bake-terra"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
         let pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
+            label: Some("retrowave-bake-terra"),
             layout: Some(&bake_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &vs,
@@ -315,10 +377,10 @@ pub fn build_gpu_res(ctx: &GpuContext) -> Result<EffectRes, EngineError> {
             multiview_mask: None,
             cache: None,
         });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = terra_tex.create_view(&wgpu::TextureViewDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
+                label: Some("retrowave-bake-terra"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -338,7 +400,125 @@ pub fn build_gpu_res(ctx: &GpuContext) -> Result<EffectRes, EngineError> {
             pass.draw(0..3, 0..1);
         }
         if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(EngineError(format!("retrowave bake '{label}' failed: {err}")));
+            return Err(EngineError(format!("retrowave bake 'terra' failed: {err}")));
+        }
+    }
+
+    // ---- Pass 2: vcrest + per-edge occlusion thresholds. Reads pass-1's terra as a
+    // sampled input (@binding(1), manual textureLoad — no sampler needed) so the baked
+    // tau values use exactly the bilinear field the runtime probed before. ----
+    {
+        let vcrest_layout = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("retrowave-vcrest-bake-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let terra_input_view = terra_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let vcrest_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("retrowave-vcrest-bake-bg"),
+            layout: &vcrest_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: aux_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&terra_input_view),
+                },
+            ],
+        });
+
+        let map = extractmarked(EFFECT.wgsl, BAKE_MAP_START, BAKE_MAP_END)?;
+        let core = extractmarked(EFFECT.wgsl, BAKE_CORE_START, BAKE_CORE_END)?;
+        let src = format!(
+            "{map}\n@group(0) @binding(0) var<uniform> bm: BakeMap;\n\
+             @group(0) @binding(1) var terra_src: texture_2d<f32>;\n{core}\n{BAKE_VCREST_MAIN}"
+        );
+        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let fs = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("retrowave-bake-vcrest"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let vcrest_pipeline_layout =
+            ctx.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("retrowave-vcrest-bake-layout"),
+                    bind_group_layouts: &[Some(&vcrest_layout)],
+                    immediate_size: 0,
+                });
+        let pipeline = ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("retrowave-bake-vcrest"),
+            layout: Some(&vcrest_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vs,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: fmt,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let view = vcrest_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("retrowave-bake-vcrest"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &vcrest_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(EngineError(format!("retrowave bake 'vcrest' failed: {err}")));
         }
     }
     ctx.queue.submit(Some(encoder.finish()));
@@ -428,12 +608,15 @@ fn terra_at(x: f32, z: f32) -> f32 {
     return mix(mix(t00, t10, ax), mix(t01, t11, ax), az);
 }
 
-// Exact lattice fetch of the crest-captured vertex heights (baked at init): same values
-// the original per-pixel 5-tap max loop computed, one textureLoad instead.
-fn vcrest_at(k: i32, m: i32) -> f32 {
+// Exact lattice fetch of the baked per-vertex data (baked at init): .r = crest-captured
+// height (the value the original per-pixel 5-tap max loop computed), .g/.b = per-edge
+// occlusion thresholds for the row/column edge starting at this vertex — one textureLoad
+// replaces both the old 5-tap loop AND up to five scattered bilinear probe fetches per
+// edge (see BAKE_VCREST_MAIN's header for the threshold algebra).
+fn vcrest_at(k: i32, m: i32) -> vec4<f32> {
     let ij = vec2<i32>(clamp(k - bm.vcrest_k0, 0, i32(bm.vcrest_w) - 1),
                        clamp(m - bm.vcrest_m0, 0, i32(bm.vcrest_h) - 1));
-    return textureLoad(vcrest_tex, ij, 0).r;
+    return textureLoad(vcrest_tex, ij, 0);
 }
 
 // ---------- hashes (sin-free; stable at any coordinate scale) ----------
@@ -548,27 +731,18 @@ fn proj(P: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(P.x / P.z, u.p0.z + (P.y - CAM_H) / P.z);
 }
 
-// Occlusion probe for a candidate edge point W: hidden iff terrain blocks the eye->W sight
-// line. Five interior samples tested against the baked heightfield (early-out on first
-// blocker). Called ONCE PER EDGE at its midpoint by seg_wire — whole-edge coherence, so a
-// wire either draws fully vertex-to-vertex or not at all: mid-air stubs are structurally
-// impossible (user rule 5).
-fn seg_hidden(W: vec3<f32>, mk: f32) -> bool {
-    let s = (W.y - CAM_H) / W.z;                 // sight-line slope in scene space
-    for (var k = 0; k < 5; k++) {
-        let uu = W.z * (f32(k) + 0.9) / 6.4;     // interior depths, skipping eye and endpoint
-        if (uu <= MTN_ZNEAR) { continue; }
-        if (mk * terra_at(uu * W.x / W.z, uu) > CAM_H + uu * s + 0.015) { return true; }
-    }
-    return false;
-}
-
 // Wire coverage (0..~1.24 pre-clamp) contributed by ONE mesh edge V0->V1 at this pixel:
 // distance from the pixel to the projected FINITE segment in pixels, analytic AA ramp of
 // fixed pixel half-width wpx (uniform weight — wires never thin to hairlines with depth).
-// Beyond a vertex the edge does not continue (no floating extensions); the whole-edge
-// occlusion test at the midpoint gates draw-vs-skip identically for every pixel.
-fn seg_wire(A: vec2<f32>, B: vec2<f32>, w0: vec3<f32>, w1: vec3<f32>,
+// Beyond a vertex the edge does not continue (no floating extensions); whole-edge occlusion
+// coherence is preserved via the per-edge threshold `tau` baked into the vcrest texture
+// (.g/.b channels): the runtime probe loop it replaced was, in exact real arithmetic,
+//     hidden  <=>  exists interior sample k:  mk * A_k > B_k   (A_k, B_k edge-static),
+// i.e.  mk > tau_e  with tau_e = min over valid samples of B_k/A_k — a single compare
+// against one value that rides the vertex fetch this pixel already does. Same draw-vs-skip
+// decision per edge for every pixel (no mid-air stubs); only float association order
+// differs from the old per-sample comparison, at ~1-ulp boundary tangencies.
+fn seg_wire(A: vec2<f32>, B: vec2<f32>, tau: f32,
             q: vec2<f32>, ppu: f32, wpx: f32, mk: f32) -> f32 {
     let ab = B - A;
     let tr = dot(q - A, ab) / max(dot(ab, ab), 1e-9);   // unclamped segment parameter
@@ -581,7 +755,7 @@ fn seg_wire(A: vec2<f32>, B: vec2<f32>, w0: vec3<f32>, w1: vec3<f32>,
     }
     let dc = d * ppu;
     if (dc > wpx * 3.2 + 4.0) { return 0.0; }           // beyond glow reach: skip the probe
-    if (seg_hidden((w0 + w1) * 0.5, mk)) { return 0.0; }   // whole-edge coherence (midpoint probe)
+    if (mk > tau) { return 0.0; }                       // whole-edge occlusion coherence (baked tau)
     let core = clamp(1.0 - dc / wpx, 0.0, 1.0);
     let glow = exp(-dc * dc / (wpx * wpx * 6.0)) * 0.24;
     return core + glow;
@@ -707,17 +881,19 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             // draw only from this window). Heights come from the baked crest-capture
             // lattice — EXACTLY the values the original runtime loop's half-cell 5-tap max
             // computed per vertex, now one textureLoad each instead of five analytic
-            // evaluations; mk scales linearly (terrain_h is exactly linear in mk).
-            var vw: array<vec3<f32>, 32>;          // vertex world positions   (iy*4 + ix)
-            var vp: array<vec2<f32>, 32>;          // their scene-space projections
+            // evaluations; mk scales linearly (terrain_h is exactly linear in mk). Each
+            // texel also carries this vertex's two outgoing-edge occlusion thresholds
+            // (.g row / .b column), so seg_wire needs no world-space endpoint args.
+            var vp: array<vec2<f32>, 32>;          // scene-space projections   (iy*4 + ix)
+            var vt: array<vec2<f32>, 32>;          // .x row-edge tau, .y column-edge tau
             for (var iy = 0; iy < 7; iy++) {
                 let zz = f32(jr - 3 + iy) * MTN_SZ;
                 for (var ix = 0; ix < 4; ix++) {
                     let xx = f32(ic - 1 + ix) * MTN_S;
                     let idx = iy * 4 + ix;
-                    let hh = vcrest_at(ic - 1 + ix, jr - 3 + iy) * mk;
-                    vw[idx] = vec3<f32>(xx, hh, zz);
-                    vp[idx] = proj(vw[idx]);
+                    let vtx = vcrest_at(ic - 1 + ix, jr - 3 + iy);
+                    vp[idx] = proj(vec3<f32>(xx, vtx.r * mk, zz));
+                    vt[idx] = vtx.gb;
                 }
             }
 
@@ -728,8 +904,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             if (qh > 0.965) { mtn_col += vec3<f32>(0.002, 0.018, 0.026); }
 
             // Wireframe: exact distance in PIXELS to each candidate edge's projected finite
-            // segment; analytic uniform-weight AA ramp; whole-edge occlusion probe. Rows and
-            // columns ONLY — the quad-cell borders — so nothing but cell edges is ever drawn.
+            // segment; analytic uniform-weight AA ramp; whole-edge occlusion via the baked
+            // per-edge tau. Rows and columns ONLY — the quad-cell borders — so nothing but
+            // cell edges is ever drawn.
             let wpx = max(1.35, u.resolution.y * 0.0015);   // core half-width px (~2.9px @1080p)
             var acc = 0.0;
 
@@ -737,7 +914,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             for (var iy = 0; iy < 7; iy++) {
                 for (var ix = 0; ix < 3; ix++) {
                     let a = iy * 4 + ix;
-                    acc += seg_wire(vp[a], vp[a + 1], vw[a], vw[a + 1], q, ppu, wpx, mk);
+                    acc += seg_wire(vp[a], vp[a + 1], vt[a].x, q, ppu, wpx, mk);
                 }
             }
 
@@ -745,7 +922,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             for (var iy = 0; iy < 6; iy++) {
                 for (var ix = 0; ix < 4; ix++) {
                     let a = iy * 4 + ix;
-                    acc += seg_wire(vp[a], vp[a + 4], vw[a], vw[a + 4], q, ppu, wpx, mk);
+                    acc += seg_wire(vp[a], vp[a + 4], vt[a].y, q, ppu, wpx, mk);
                 }
             }
 
