@@ -258,7 +258,14 @@ fn fieldG(p: vec2<f32>, t: f32) -> vec4<f32> {
 // This scalar is what the three CA samples read at offset positions.
 // ---------------------------------------------------------------------------
 fn shadeL(q: vec2<f32>, t: f32) -> f32 {
-    let fg = fieldG(q, t);
+    return shade_fg(fieldG(q, t), q, t);
+}
+
+// Shading core given a precomputed field evaluation. Split out so fs_main can
+// feed the center CA tap's fieldG result straight into the surface-detail pass,
+// which needs the same vec4 (its .w interior metric) — one field evaluation per
+// pixel instead of two, bit-identical (fieldG is pure).
+fn shade_fg(fg: vec4<f32>, q: vec2<f32>, t: f32) -> f32 {
     let F = fg.x;
     var g = vec2<f32>(fg.y, fg.z);
 
@@ -339,8 +346,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let rl = max(length(lp), 1e-3);
     let off = (lp / rl) * delta;
 
+    // Center-tap field shared by the middle CA sample and the detail pass below.
+    let fgC = fieldG(p, t);
     let colR = shadeL(p + off, t);
-    let colG = shadeL(p, t);
+    let colG = shade_fg(fgC, p, t);
     let colB = shadeL(p - off, t);
     var col = vec3<f32>(colR, colG, colB);
 
@@ -349,10 +358,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // Weighted toward the membrane node so filaments stay polished while the
     // sheet gets its hammered/cracked character — real surface VARIATION, not a
     // uniform filter over everything.
+    // fgC.w is smoothstep(1.35, 2.6, F): exactly +0 whenever F <= 1.35 (the vast
+    // majority of pixels — black voids dominate). There the whole detail term is
+    // (pitD + crackD) * 0 = ±0 added to strictly non-negative channel values, so
+    // skipping its noise/worley evaluations is bit-identical; inside masses it
+    // runs exactly as before.
     let detP = clamp(u.p1.y, 0.0, 1.0);
-    if (detP > 0.01) {
-        let fg0 = fieldG(p, t);
-        let interior = fg0.w;
+    if (detP > 0.01 && fgC.w > 0.0) {
+        let interior = fgC.w;
         // Membrane node anchor (same closed form as in fieldG).
         let mSpan = clamp(u.aspect * 0.78, 0.9, 3.2);
         let memC = vec2<f32>(0.52 * mSpan + clamp(u.p0.w, 0.0, 2.0) * 0.14 * sin(t * 0.05 + 4.0),

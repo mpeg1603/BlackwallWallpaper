@@ -138,34 +138,47 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     for (var i = 0; i < 5; i++) {
         let df = f32(i) / 4.0;                              // 0 far ... 1 near
         let seedv = 13.0 + f32(i) * 47.0;
-        let baseY = mix(0.38, -1.15, pow(df, 1.12))       // nearer rows sit lower
-                  + (vnoise(vec2<f32>(p.x * (0.9 + 0.6 * df) + f32(i) * 3.1, seedv * 0.61)) - 0.5)
-                    * (0.08 + 0.14 * df);                  // rolling terrain per row
+        let baseYc = mix(0.38, -1.15, pow(df, 1.12));      // nearer rows sit lower (terrain-center baseline)
         let hgt   = mix(0.20, 1.35, pow(df, 1.70));        // and rise taller
         let cpp   = dens * mix(2.8, 1.05, df);             // cells per x unit: far = fine spikes
         let jf = clamp(res.x / (1.2 * u.aspect * cpp), 6.0, 64.0); // ~4px branch notches
 
-        let edge = baseY + hgt * spruce(p.x * cpp + seedv * 0.37, p.x, seedv, det, jf,
-                                        mix(0.30, 0.58, df),   // min body height
-                                        mix(0.30, 0.12, df),   // understorey floor
-                                        cpp / 4.5);            // stand-cluster scale
-        let inside = 1.0 - smoothstep(-aa, aa, p.y - edge);
+        // Sky-skip guard (bit-identical): a strict upper bound on this layer's edge
+        // over ALL screen x. spruce() < 1.4 always (ht = (hb+(1-hb)*r2)*hm < 1 with
+        // clamp(s,0,1.4); emergent spires < 1.28; understorey g <= uc*1.45 <= 0.435)
+        // and the rolling-terrain vnoise stays within +-half its amplitude, so
+        // edge < baseYc + (0.08+0.14df)/2 + hgt*1.4. Pixels at least 2aa above that
+        // bound get inside == exactly 0 from smoothstep saturation, leaving col
+        // bit-unchanged — the whole layer body (terrain vnoise, spruce k-loop, both
+        // fbm fields) is skipped for them instead.
+        let edgeUB = baseYc + (0.08 + 0.14 * df) * 0.5 + hgt * 1.4;
+        if (p.y < edgeUB + 2.0 * aa) {
+            let baseY = baseYc
+                      + (vnoise(vec2<f32>(p.x * (0.9 + 0.6 * df) + f32(i) * 3.1, seedv * 0.61)) - 0.5)
+                        * (0.08 + 0.14 * df);              // rolling terrain per row
 
-        // Aerial perspective: far ridges are mostly fog; only wisps touch the near ones.
-        let aer = pow(1.0 - df, 1.35);
-        let mottle = fbm(vec2<f32>(p.x * 3.1 + seedv, p.y * 2.2));           // interior texture
-        var fill = nearTree * (mix(0.78, 0.60, df) + 0.42 * mottle);         // solid tree colour
-        fill *= 1.0 - 0.38 * df * smoothstep(0.15, -1.0, p.y);               // shade toward floor
+            let edge = baseY + hgt * spruce(p.x * cpp + seedv * 0.37, p.x, seedv, det, jf,
+                                            mix(0.30, 0.58, df),   // min body height
+                                            mix(0.30, 0.12, df),   // understorey floor
+                                            cpp / 4.5);            // stand-cluster scale
+            let inside = 1.0 - smoothstep(-aa, aa, p.y - edge);
 
-        let wp = vec2<f32>(p.x * (1.9 - 0.7 * df) - t * drift * (0.05 + 0.10 * df),
-                           p.y * (3.0 + 1.0 * df) + seedv);                  // elongated banks
-        let wn = fbm(wp) * 0.78 + 0.22 * fbm(wp * vec2<f32>(2.3, 1.4) + 9.1);
-        let wisp = smoothstep(0.52, 0.88, wn);                               // distinct drifting banks
-        let band = exp(-abs(p.y - edge) * 3.2);                              // mist hugs the canopy line
-        var wash = clamp(aer * (0.30 + 0.40 * fogA)
-                       + wisp * fogA * (0.10 + 0.85 * band) * mix(0.75, 0.45, df), 0.0, 1.0);
-        let hazeC = mix(fogMid, fogHi, smoothstep(-0.35, 0.95, p.y)) * breathe;
-        col = mix(col, mix(fill, hazeC, wash), inside);
+            // Aerial perspective: far ridges are mostly fog; only wisps touch the near ones.
+            let aer = pow(1.0 - df, 1.35);
+            let mottle = fbm(vec2<f32>(p.x * 3.1 + seedv, p.y * 2.2));           // interior texture
+            var fill = nearTree * (mix(0.78, 0.60, df) + 0.42 * mottle);         // solid tree colour
+            fill *= 1.0 - 0.38 * df * smoothstep(0.15, -1.0, p.y);               // shade toward floor
+
+            let wp = vec2<f32>(p.x * (1.9 - 0.7 * df) - t * drift * (0.05 + 0.10 * df),
+                               p.y * (3.0 + 1.0 * df) + seedv);                  // elongated banks
+            let wn = fbm(wp) * 0.78 + 0.22 * fbm(wp * vec2<f32>(2.3, 1.4) + 9.1);
+            let wisp = smoothstep(0.52, 0.88, wn);                               // distinct drifting banks
+            let band = exp(-abs(p.y - edge) * 3.2);                              // mist hugs the canopy line
+            var wash = clamp(aer * (0.30 + 0.40 * fogA)
+                           + wisp * fogA * (0.10 + 0.85 * band) * mix(0.75, 0.45, df), 0.0, 1.0);
+            let hazeC = mix(fogMid, fogHi, smoothstep(-0.35, 0.95, p.y)) * breathe;
+            col = mix(col, mix(fill, hazeC, wash), inside);
+        }
     }
 
     // A whisper of drifting mist across the upper scene (fog sheets in front of ridges).

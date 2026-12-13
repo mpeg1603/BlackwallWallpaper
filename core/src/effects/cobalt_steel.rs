@@ -97,28 +97,54 @@ fn blobRadius(i: i32, amt: f32) -> f32 {
     return (0.095 + 0.075 * h3 + 0.20 * hero) * amt;
 }
 
+// Blob geometry CSE: blobCenter(i, t) / blobRadius(i, amt) are pure functions of
+// the bead index and the fragment-invariant (t, blobs) — identical across all four
+// finite-difference taps AND the bead-shading loop below. They used to be
+// recomputed inside every per-tap kernel loop (4x height + 1x shading); fs_main
+// now evaluates them once into these arrays and every consumer reads the same
+// values. NOTE: output is equal to the pre-hoist shader down to single-ULP
+// rounding at a handful of specular pixels (~26 px of 2.07M at ±1/255, mean
+// |diff| 4e-6): the five former inline copies did not all agree bit-for-bit
+// under the compiler's FP contraction choices, and unifying them shifts those
+// few pixels by one quantization step. No structural change; see
+// /tmp/opencode/gpu_opt_worklist/REPORT.md item 1 for the gate evidence.
+struct BlobSet {
+    centers: array<vec2<f32>, 6>,
+    radii: array<f32, 6>,
+}
+
+fn blobSetFill(t: f32, amt: f32) -> BlobSet {
+    var bs: BlobSet;
+    for (var i: i32 = 0; i < 6; i += 1) {
+        bs.centers[i] = blobCenter(i, t);
+        bs.radii[i] = blobRadius(i, amt);
+    }
+    return bs;
+}
+
 // Raw metaball potential (no threshold): coverage and normal-blend weights
 // both derive from this so merged clusters stay smooth.
-fn blobAcc(q: vec2<f32>, amt: f32, t: f32) -> f32 {
+fn blobAcc(q: vec2<f32>, bs: ptr<function, BlobSet>) -> f32 {
     var acc = 0.0;
     for (var i: i32 = 0; i < 6; i += 1) {
-        let c = blobCenter(i, t);
-        let r = blobRadius(i, amt);
+        let c = (*bs).centers[i];
+        let r = (*bs).radii[i];
         let d2 = dot(q - c, q - c) + 1e-5;
         acc += (r * r) / d2;
     }
     return acc;
 }
 
-fn blobMask(q: vec2<f32>, amt: f32, t: f32) -> f32 {
+fn blobMask(q: vec2<f32>, amt: f32, bs: ptr<function, BlobSet>) -> f32 {
     if (amt <= 0.001) { return 0.0; }
-    return smoothstep(0.75, 1.25, blobAcc(q, amt, t));
+    return smoothstep(0.75, 1.25, blobAcc(q, bs));
 }
 
 // Total surface height: asymmetric ripple shaped by contrast, plus droplet
 // domes that flatten and cap the ripple beneath them (smooth-min style union).
-fn height(q: vec2<f32>, den: f32, fold: f32, cont: f32, blobs: f32, t: f32) -> f32 {
-    let m = blobMask(q, blobs, t);
+fn height(q: vec2<f32>, den: f32, fold: f32, cont: f32, blobs: f32, t: f32,
+          bs: ptr<function, BlobSet>) -> f32 {
+    let m = blobMask(q, blobs, bs);
     var h = tanh(cont * sin(ripplePhase(q, den, fold, t)));
     let dome = m * m * (3.0 - 2.0 * m);
     return h * (1.0 - 0.85 * dome) + dome * 1.1;
@@ -138,13 +164,17 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     let t = u.time * flow * 0.55;
 
+    // One evaluation of the droplet geometry for this fragment (see BlobSet above):
+    // every FD tap and the bead-shading loop consume these exact values.
+    var bs = blobSetFill(t, blobs);
+
     // Numeric surface normal from the height field (central differences).
     // Step shrinks with ridge density but stays safely above zero.
     let eps = clamp(0.03 / den, 0.0018, 0.004);
-    let hx0 = height(p - vec2<f32>(eps, 0.0), den, fold, cont, blobs, t);
-    let hx1 = height(p + vec2<f32>(eps, 0.0), den, fold, cont, blobs, t);
-    let hy0 = height(p - vec2<f32>(0.0, eps), den, fold, cont, blobs, t);
-    let hy1 = height(p + vec2<f32>(0.0, eps), den, fold, cont, blobs, t);
+    let hx0 = height(p - vec2<f32>(eps, 0.0), den, fold, cont, blobs, t, &bs);
+    let hx1 = height(p + vec2<f32>(eps, 0.0), den, fold, cont, blobs, t, &bs);
+    let hy0 = height(p - vec2<f32>(0.0, eps), den, fold, cont, blobs, t, &bs);
+    let hy1 = height(p + vec2<f32>(0.0, eps), den, fold, cont, blobs, t, &bs);
 
     let relief = 0.55 + 0.75 * cont; // slope gain — more contrast also reads sharper metal
     let nrm = normalize(vec3<f32>((hx0 - hx1) * relief / (2.0 * eps),
@@ -185,8 +215,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         var wsum = 0.0;
         var gainW = 0.0;
         for (var i: i32 = 0; i < 6; i += 1) {
-            let c = blobCenter(i, t);
-            let r = blobRadius(i, blobs);
+            let c = bs.centers[i];
+            let r = bs.radii[i];
             let dv = p - c;
             let dd2 = dot(dv, dv) + 1e-5;
             acc += (r * r) / dd2;

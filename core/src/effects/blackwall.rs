@@ -126,8 +126,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // During a bloom the strands near it shear sideways harder (continuous fbm field now,
     // replacing v3's per-2px-band floor(px.y*0.5) quantized shear).
-    let shear = (wfbi(vec2<f32>(pn.y * 2.6 - t * 1.1, b_slot * 0.37)) - 0.47);
-    px.x += shear * 18.0 * glitch * bloom;
+    // Bloom-gate guard (bit-identical): bloom is a product of non-negative factors
+    // (step * smoothstep * sin(pi*fract)), so it is exactly +0 outside active blooms —
+    // most of the screen, and entire off-slots. There the added term is ±0 and no later
+    // use of px.x (floor / i32 hash keys / fx) distinguishes the sign of zero, so
+    // skipping the wfbi fbm evaluation for those pixels changes nothing bit-for-bit.
+    if (bloom > 0.0) {
+        let shear = (wfbi(vec2<f32>(pn.y * 2.6 - t * 1.1, b_slot * 0.37)) - 0.47);
+        px.x += shear * 18.0 * glitch * bloom;
+    }
 
     // ---- fluctuation surge: a slow bright wave sweeping horizontally across the wall ----
     let nx   = pn.x / max(u.aspect, 0.001);   // [-1,1] regardless of monitor shape
