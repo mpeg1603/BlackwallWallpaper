@@ -909,6 +909,11 @@ pub fn run(
     crate::logln!("[blackwall] {}", sink.describe());
     crate::logln!("[blackwall] {}", detector.describe());
 
+    // Occlusion is consulted PER OUTPUT: this worker only ever asks about the
+    // monitor it currently renders on. None (compositor picked) => unknown
+    // output, which fails open to Running forever. Updated on SetOutput.
+    let mut occlusion_output = cfg.output.clone();
+
     // Probe once on the initial surface to negotiate formats/present modes;
     // they are stable across surfaces of one connection, and the probe is
     // replaced by the live surface right after (output switches recreate it).
@@ -1048,6 +1053,7 @@ pub fn run(
                             w = nw.max(1);
                             h = nh.max(1);
                             surface.configure(&ctx.device, &surface_config(format, w, h, present_mode));
+                            occlusion_output = Some(name.clone()); // follow the wallpaper's occlusion verdicts
                             crate::logln!("[blackwall] moved to output '{name}' ({}x{})", w, h);
                         }
                         Err(e) => crate::logln!("[blackwall] wgpu surface recreation failed: {e}"),
@@ -1060,8 +1066,9 @@ pub fn run(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        // 3) Occlusion gate: opaque fullscreen window on top => stop rendering.
-        if detector.state() == crate::occlusion::RenderState::Paused {
+        // 3) Occlusion gate (per output): an opaque fullscreen window covering
+        // THIS monitor => stop rendering; other monitors are unaffected.
+        if detector.state_for(occlusion_output.as_deref().unwrap_or("")) == crate::occlusion::RenderState::Paused {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
