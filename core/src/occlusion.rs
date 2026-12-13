@@ -138,6 +138,9 @@ fn is_relevant_event(line: &str) -> bool {
             | "closewindow"
             | "movewindow"
             | "movewindowv2"
+            // Hyprland 0.57 emits `fullscreen>>N` (verified live against the
+            // socket); older builds/docs call it `fullscreenstate`. Accept both.
+            | "fullscreen"
             | "fullscreenstate"
             | "workspace"
             | "activespecial"
@@ -366,6 +369,24 @@ mod tests {
 
     fn policy() -> OcclusionPolicy {
         OcclusionPolicy::default() // includes kitty, Alacritty, ghostty, ...
+    }
+
+    /// Event-name filter regression: Hyprland 0.57 emits `fullscreen>>N` (NOT
+    /// the documented `fullscreenstate`); a live e2e run showed fullscreen
+    /// toggles were silently dropped and pausing never fired. Both spellings
+    /// must trigger re-evaluation; unrelated events must not.
+    #[test]
+    fn fullscreen_event_names_are_relevant() {
+        for line in [
+            "fullscreen>>2",       // 0.57 realtime name (the e2e regression)
+            "fullscreenstate>>2",  // documented / older builds
+            "openwindow>>2,",      // still relevant
+        ] {
+            assert!(is_relevant_event(line), "'{line}' must re-evaluate");
+        }
+        for line in ["createfile>>>x", "activeworkspace>>1", "garbage"] {
+            assert!(!is_relevant_event(line), "'{line}' must be ignored");
+        }
     }
 
     /// Empty monitor table: exercises the pure fullscreen-flag path exactly as
