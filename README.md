@@ -99,11 +99,28 @@ Single-command page: `blackwall <cmd> --help`.
 | `blackwall effect <id> [--output NAME] [--params v0,...] [--fps N]` | Apply a procedural effect |
 | `blackwall img <path\|folder> [--output NAME] [--interval 30m] [--scaling cover\|fit\|stretch\|tile] [--anchor middle\|top\|bottom\|left\|right]` | Apply an image/GIF/WebP wallpaper (with fit options), or a folder slideshow |
 | `blackwall query [--json]` | Show current per-output assignments |
+| `blackwall pause [OUTPUT]` / `play [OUTPUT]` / `toggle [OUTPUT]` | Freeze wallpaper effects on the current frame (~0% GPU) or resume; targets one output or all |
 | `blackwall stop` | Shut the daemon down cleanly |
 | `blackwall run <effect> ...` | One-off render without the daemon (preview/testing) |
 | `blackwall tui [effect]` | Interactive control panel talking to the daemon |
 | `blackwall export <effect\|image> [--width N] [--height N] [--times a,b,c] [--out DIR] [--pattern FMT]` | Render frames to PNG (effects or image fitment QA) |
 | `blackwall bench [effects...] [--frames N]` | Per-effect GPU cost table (ms/frame) |
+
+### Pause / play — freeze effects on screen
+
+```bash
+blackwall pause DP-3    # freeze one output's animation where it is
+blackwall toggle        # flip every output between playing and frozen
+blackwall play          # resume everything
+```
+
+`pause` stops the workers from rendering or presenting entirely, so GPU usage for a
+frozen wallpaper drops to ~0% while the compositor keeps showing (the last committed
+frame). Pause state is ephemeral — restarting `blackwall daemon` plays again — and any
+content change (`effect`, `img`) auto-resumes that output. It composes with occlusion
+pausing: resuming an output still covered by a fullscreen window leaves it frozen until
+uncovered. Pass no `[OUTPUT]` to act on all outputs; `query --json` reports the manual
+pause state per output under `"paused"`.
 
 ## TUI keys
 

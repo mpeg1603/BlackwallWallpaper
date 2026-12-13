@@ -26,6 +26,12 @@ type WorkerMap = HashMap<String, Sender<LiveCmd>>;
 /// counter; rotation threads compare against their own and exit when stale.
 type SlideGens = Arc<Mutex<HashMap<String, u64>>>;
 
+/// Mirror of each output's USER-initiated pause state (`blackwall pause/play/
+/// toggle`). Tracks ONLY manual pauses — an occlusion-paused worker still reads
+/// `false` here because the user never asked for that one. Ephemeral: not
+/// persisted to state.toml (daemon restart => everything plays again).
+type PauseStates = Arc<Mutex<HashMap<String, bool>>>;
+
 // ------------------------------ slideshow core -------------------------------
 
 const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
@@ -217,6 +223,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     // ---- Spawn one worker thread per output. -------------------------------
     let slide_gens: SlideGens = Arc::new(Mutex::new(HashMap::new()));
     let slide_clock = Arc::new(AtomicU64::new(0));
+    let pause_states: PauseStates = Arc::new(Mutex::new(HashMap::new()));
 
     let mut workers: WorkerMap = HashMap::new();
     for (name, w, h) in &outputs {
@@ -341,8 +348,9 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
         let state = Arc::clone(&state);
         let slide_gens2 = Arc::clone(&slide_gens);
         let slide_clock2 = Arc::clone(&slide_clock);
+        let pause_states2 = Arc::clone(&pause_states);
         std::thread::spawn(move || {
-            if let Err(e) = serve_conn(stream, &workers, &state, &slide_gens2, &slide_clock2) {
+            if let Err(e) = serve_conn(stream, &workers, &state, &slide_gens2, &slide_clock2, &pause_states2) {
                 crate::logln!("[blackwall] client error: {e}");
             }
         });
@@ -362,6 +370,7 @@ fn serve_conn(
     state: &Arc<Mutex<StateMap>>,
     slide_gens: &SlideGens,
     slide_clock: &AtomicU64,
+    pause_states: &PauseStates,
 ) -> Result<(), EngineError> {
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
@@ -376,7 +385,7 @@ fn serve_conn(
                 continue;
             }
         };
-        let resp = dispatch(&req, workers, state, &slide_gens, &slide_clock);
+        let resp = dispatch(&req, workers, state, &slide_gens, &slide_clock, pause_states);
         let is_stop = req.get("cmd").and_then(Value::as_str) == Some("stop");
         if writeln!(stream, "{resp}").is_err() {
             return Ok(());
@@ -397,6 +406,7 @@ fn dispatch(
     state: &Arc<Mutex<StateMap>>,
     slide_gens: &SlideGens,
     slide_clock: &AtomicU64,
+    pause_states: &PauseStates,
 ) -> Value {
     match req.get("cmd").and_then(Value::as_str) {
         Some("query") => {
@@ -405,7 +415,15 @@ fn dispatch(
             for (name, a) in guard.iter() {
                 assignments.insert(name.clone(), assignment_to_json(a));
             }
-            json!({"ok": true, "workers": workers.keys().collect::<Vec<_>>(), "assignments": assignments})
+            drop(guard);
+            // Manual-pause state per output (false for unknown => never paused).
+            // Occlusion pausing is deliberately NOT reflected here.
+            let pguard = pause_states.lock().unwrap_or_else(|p| p.into_inner());
+            let mut paused = serde_json::Map::new();
+            for name in workers.keys() {
+                paused.insert(name.clone(), json!(pguard.get(name).copied().unwrap_or(false)));
+            }
+            json!({"ok": true, "workers": workers.keys().collect::<Vec<_>>(), "assignments": assignments, "paused": paused})
         }
         Some("set") => {
             let target = req.get("target").and_then(Value::as_str).unwrap_or("all");
@@ -494,6 +512,15 @@ fn dispatch(
                 return json!({"ok": false, "error": "no workers matched"});
             }
 
+            // A content change resumes playback inside the worker (Switch/SetImage
+            // clear its manual-pause flag) — keep the mirror in sync.
+            {
+                let mut pg = pause_states.lock().unwrap_or_else(|p| p.into_inner());
+                for name in &applied {
+                    pg.insert(name.clone(), false);
+                }
+            }
+
             // Optional per-command fps cap for the targeted workers.
             if let Some(f) = req.get("fps").and_then(Value::as_u64) {
                 for name in &applied {
@@ -522,9 +549,68 @@ fn dispatch(
             let _ = std::fs::remove_file(config::socket_path());
             json!({"ok": true, "applied": ["all"]})
         }
+        // pause / play / toggle: freeze or unfreeze rendering per output — paused
+        // workers stop presenting entirely (the compositor keeps showing the last-
+        // committed frame, so animation freezes at ~0% GPU), resumed ones pace from
+        // "now". The `pause_states` mirror tracks ONLY these user-initiated pauses;
+        // occlusion-paused outputs still read false. Ephemeral — never persisted to
+        // state.toml (daemon restart => playing again). Response shape is uniform:
+        // {"ok": true, "applied": [...], "paused": {<output>: <new state>, ...}}
+        // where every targeted output maps to its RESULTING paused bool (toggle on
+        // a mixed group flips each independently; clients can print per-output status).
+        Some(c @ ("pause" | "play" | "toggle")) => apply_pause_cmd(c, workers, pause_states, req),
         Some(other) => json!({"ok": false, "error": format!("unknown cmd '{other}'")}),
         None => json!({"ok": false, "error": "missing 'cmd'"}),
     }
+}
+
+/// Shared body of the pause / play / toggle commands. Targeting matches "set":
+/// absent/"all" = every worker key; a name must exist in `workers`. Toggle flips
+/// each targeted output's CURRENT mirror value independently, so mixed-state
+/// groups (pause DP-3 only, then `toggle`) behave per output. Sends LiveCmd::Pause
+/// or LiveCmd::Resume and records the resulting state in the pause mirror.
+fn apply_pause_cmd(
+    cmd: &str,
+    workers: &Arc<WorkerMap>,
+    pause_states: &PauseStates,
+    req: &Value,
+) -> Value {
+    let target = req.get("target").and_then(Value::as_str).unwrap_or("all");
+
+    let targets: Vec<String> = match target {
+        "all" => workers.keys().cloned().collect(),
+        name => {
+            if workers.contains_key(name) {
+                vec![name.to_string()]
+            } else {
+                return json!({"ok": false, "error": format!("unknown output '{target}'")});
+            }
+        }
+    };
+
+    let mut pg = pause_states.lock().unwrap_or_else(|p| p.into_inner());
+    let mut applied = Vec::new();
+    let mut paused_map = serde_json::Map::new();
+    for name in &targets {
+        // Resulting state: toggle flips this output's current value; the other two set it.
+        let new_state = match cmd {
+            "pause" => true,
+            "play" => false,
+            _ => !pg.get(name).copied().unwrap_or(false),
+        };
+        if let Some(tx) = workers.get(name) {
+            let live = if new_state { LiveCmd::Pause } else { LiveCmd::Resume };
+            let _ = tx.send(live);
+            pg.insert(name.clone(), new_state);
+            applied.push(name.clone());
+            paused_map.insert(name.clone(), json!(new_state));
+        }
+    }
+
+    if applied.is_empty() {
+        return json!({"ok": false, "error": "no workers matched"});
+    }
+    json!({"ok": true, "applied": applied, "paused": paused_map})
 }
 
 fn assignment_to_json(a: &Assignment) -> Value {
@@ -596,6 +682,7 @@ pub fn request(req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::config::OcclusionConfig;
+    use std::sync::mpsc::Receiver;
 
     fn oc() -> OcclusionConfig {
         OcclusionConfig::default() // enabled = true, keep_for absent (built-in list)
@@ -658,6 +745,118 @@ mod tests {
 
         let d = resolve_occlusion(false, None, &oc());
         assert!(d.describe().contains("keep-for [kitty"), "{}", d.describe());
+    }
+
+    // --------------------------- pause / play / toggle ---------------------------
+
+    /// Two fake workers with kept receivers so tests can assert on the exact
+    /// LiveCmds a dispatch delivers; plus an empty pause mirror. No I/O involved.
+    fn pause_fixture() -> (Arc<WorkerMap>, Vec<(String, Receiver<LiveCmd>)>, PauseStates) {
+        let mut workers = HashMap::new();
+        let mut rxs: Vec<(String, Receiver<LiveCmd>)> = Vec::new();
+        for name in ["DP-3", "HDMI-A-1"] {
+            let (tx, rx) = std::sync::mpsc::channel::<LiveCmd>();
+            workers.insert(name.to_string(), tx);
+            rxs.push((name.to_string(), rx));
+        }
+        (Arc::new(workers), rxs, Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    /// One receiver by output name (clone-free borrow for try_recv assertions).
+    fn rx_of<'a>(rxs: &'a [(String, Receiver<LiveCmd>)], name: &str) -> &'a Receiver<LiveCmd> {
+        rxs.iter().find(|(n, _)| n == name).map(|(_, r)| r).expect("fixture output")
+    }
+
+    /// dispatch() needs these; pause commands never touch the slideshow state.
+    fn slide_fixture() -> (SlideGens, AtomicU64) {
+        (Arc::new(Mutex::new(HashMap::new())), AtomicU64::new(0))
+    }
+
+    /// Pause-all: every worker gets LiveCmd::Pause, mirror flips all true, and the
+    /// response carries ok + a per-output paused map.
+    #[test]
+    fn pause_all_notifies_every_worker_and_mirror() {
+        let (workers, rxs, pausers) = pause_fixture();
+        let (gens, clock) = slide_fixture();
+        let state: Arc<Mutex<StateMap>> = Arc::new(Mutex::new(StateMap::default()));
+
+        let resp = dispatch(&json!({"cmd": "pause"}), &workers, &state, &gens, &clock, &pausers);
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(resp["paused"]["DP-3"], json!(true));
+        assert_eq!(resp["paused"]["HDMI-A-1"], json!(true));
+
+        for (_, rx) in &rxs {
+            assert!(matches!(rx.try_recv(), Ok(LiveCmd::Pause)));
+        }
+        let mirror = pausers.lock().unwrap();
+        assert_eq!(mirror.get("DP-3"), Some(&true));
+        assert_eq!(mirror.get("HDMI-A-1"), Some(&true));
+    }
+
+    /// Toggle targets one output only: it flips back to playing while the other
+    /// output's channel is untouched and its mirror entry unchanged.
+    #[test]
+    fn toggle_targets_only_the_named_output() {
+        let (workers, rxs, pausers) = pause_fixture();
+        let (gens, clock) = slide_fixture();
+        let state: Arc<Mutex<StateMap>> = Arc::new(Mutex::new(StateMap::default()));
+
+        // Pause DP-3 only => it pauses; HDMI-A-1 is never addressed.
+        let r = dispatch(&json!({"cmd": "pause", "target": "DP-3"}), &workers, &state, &gens, &clock, &pausers);
+        assert_eq!(r["ok"], json!(true));
+        assert!(matches!(rx_of(&rxs, "DP-3").try_recv(), Ok(LiveCmd::Pause)));
+
+        // Toggle DP-3 => back to playing; the other output sees nothing new.
+        let r = dispatch(&json!({"cmd": "toggle", "target": "DP-3"}), &workers, &state, &gens, &clock, &pausers);
+        assert_eq!(r["ok"], json!(true));
+        assert_eq!(r["paused"]["DP-3"], json!(false));
+        assert!(matches!(rx_of(&rxs, "DP-3").try_recv(), Ok(LiveCmd::Resume)));
+
+        let mirror = pausers.lock().unwrap();
+        assert_eq!(mirror.get("DP-3"), Some(&false), "toggle must flip the targeted output");
+        assert!(!mirror.contains_key("HDMI-A-1"), "untargeted outputs stay out of the mirror");
+    }
+
+    /// query keeps its existing keys and adds a per-output "paused" map covering
+    /// ALL workers (unknown/never-paused entries default to false).
+    #[test]
+    fn query_reports_paused_state_per_output() {
+        let (workers, rxs, pausers) = pause_fixture();
+        let (gens, clock) = slide_fixture();
+        let state: Arc<Mutex<StateMap>> = Arc::new(Mutex::new(StateMap::default()));
+
+        // One output paused; the other untouched (false by default).
+        dispatch(&json!({"cmd": "pause", "target": "DP-3"}), &workers, &state, &gens, &clock, &pausers);
+
+        let resp = dispatch(&json!({"cmd": "query"}), &workers, &state, &gens, &clock, &pausers);
+        assert_eq!(resp["ok"], json!(true));
+        assert!(resp["workers"].is_array(), "existing 'workers' key must survive");
+        assert!(resp["assignments"].is_object(), "existing 'assignments' key must survive");
+        assert_eq!(resp["paused"]["DP-3"], json!(true));
+        assert_eq!(resp["paused"]["HDMI-A-1"], json!(false), "non-paused outputs still appear, as false");
+
+        // Drain so the fixture's senders aren't mistaken for failures.
+        let _: Vec<_> = rxs.iter().map(|(_, rx)| rx.try_recv()).collect();
+    }
+
+    /// A target name that is not a live worker errors out (nothing sent).
+    #[test]
+    fn pause_unknown_output_errors() {
+        let (workers, rxs, pausers) = pause_fixture();
+        let (gens, clock) = slide_fixture();
+        let state: Arc<Mutex<StateMap>> = Arc::new(Mutex::new(StateMap::default()));
+
+        for cmd in ["pause", "play", "toggle"] {
+            let resp = dispatch(
+                &json!({"cmd": cmd, "target": "VGX-9"}),
+                &workers, &state, &gens, &clock, &pausers,
+            );
+            assert_eq!(resp["ok"], json!(false));
+            assert!(resp["error"].as_str().unwrap_or("").contains("unknown output"), "{resp}");
+        }
+        for (_, rx) in &rxs {
+            assert!(matches!(rx.try_recv(), Err(_)), "no LiveCmd may reach workers on error");
+        }
     }
 }
 

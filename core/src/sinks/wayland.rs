@@ -51,6 +51,11 @@ pub enum LiveCmd {
     SetFps(u32),
     /// Move the wallpaper surface to another output by name.
     SetOutput(String),
+    /// Freeze rendering; last frame stays on screen (the compositor keeps
+    /// displaying it — no GPU work until a Resume or new content arrives).
+    Pause,
+    /// Undo a [`LiveCmd::Pause`]; animation continues from where it froze.
+    Resume,
     Stop,
 }
 
@@ -986,6 +991,9 @@ pub fn run(
 
     let start = Instant::now();
     let mut next_frame = start;
+    // Manual pause flag (`blackwall pause`): stops rendering entirely, like the
+    // occlusion gate below. Cleared by Resume and by any content change.
+    let mut manual_paused = false;
     crate::logln!(
         "[blackwall] presenting format={:?} mode={} {}",
         format,
@@ -1018,6 +1026,8 @@ pub fn run(
                 if let Some(eff) = effects::get(&id) {
                     content = Content::Effect(build_run_state(ctx, &ubo, format, eff)?);
                     effects::seed_params(eff, uniforms);
+                    // Any new content resumes playback (a frozen frame is stale by definition).
+                    manual_paused = false;
                     crate::logln!("[blackwall] switched to '{}'", eff.id);
                 } else {
                     crate::logln!("[blackwall] unknown effect '{id}' (ignored)");
@@ -1025,7 +1035,10 @@ pub fn run(
             }
             Ok(LiveCmd::SetImage(req)) => {
                 match load_image_content(ctx, &ubo, format, &req, uniforms.time) {
-                    Ok(ic) => content = Content::Image(ic),
+                    Ok(ic) => {
+                        content = Content::Image(ic);
+                        manual_paused = false; // new wallpaper resumes playback
+                    }
                     Err(e) => crate::logln!("[blackwall] image load failed ({e}) — keeping current"),
                 }
             }
@@ -1061,14 +1074,29 @@ pub fn run(
                 }
                 Err(e) => crate::logln!("[blackwall] {e}"),
             },
+            Ok(LiveCmd::Pause) => {
+                if !manual_paused {
+                    manual_paused = true;
+                    crate::logln!("[blackwall] paused (frame frozen on screen)");
+                }
+            }
+            Ok(LiveCmd::Resume) => {
+                if manual_paused {
+                    manual_paused = false;
+                    next_frame = Instant::now(); // resync pacing so we don't burst-catch-up
+                    crate::logln!("[blackwall] resumed");
+                }
+            }
             Ok(LiveCmd::Stop) => break,
             Err(RecvTimeoutError::Disconnected) => break, // TUI gone: exit cleanly
             Err(RecvTimeoutError::Timeout) => {}
         }
 
         // 3) Occlusion gate (per output): an opaque fullscreen window covering
-        // THIS monitor => stop rendering; other monitors are unaffected.
-        if detector.state_for(occlusion_output.as_deref().unwrap_or("")) == crate::occlusion::RenderState::Paused {
+        // THIS monitor => stop rendering; other monitors are unaffected. Manual
+        // pause composes with it: Resume clears only the MANUAL flag, so outputs
+        // still covered by a fullscreen window stay paused until uncovered again.
+        if manual_paused || detector.state_for(occlusion_output.as_deref().unwrap_or("")) == crate::occlusion::RenderState::Paused {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }

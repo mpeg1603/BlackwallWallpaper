@@ -24,6 +24,7 @@ fn usage() -> ! {
          blackwall img <path|folder> [--output NAME] [--interval 30m] \
              [--scaling cover|fit|stretch|tile] [--anchor middle|top|bottom|left|right]\n    \
          blackwall query [--json]\n    \
+         blackwall pause [OUTPUT] | play [OUTPUT] | toggle [OUTPUT]\n    \
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
          blackwall export <effect|image> [--width N] [--height N] [--times a,b,c] \
@@ -195,6 +196,42 @@ next `blackwall daemon` start restores them exactly. Fails with exit 1 when no d
 is listening."#
     ),
     (
+        "pause",
+        r#"blackwall pause [OUTPUT] — freeze wallpaper effects on their current frame
+
+Stops the targeted outputs' workers from rendering or presenting entirely, so GPU
+usage drops to ~0%. The compositor keeps displaying the last-committed buffer: the
+animation simply freezes on screen. Nothing is captured or saved to disk. State is
+ephemeral — restarting `blackwall daemon` plays again — and any content change
+(`effect`, `img`) auto-resumes that output.
+
+Composes with occlusion pausing: resuming an output that a fullscreen window still
+covers keeps it frozen until uncovered (the manual flag clears, the detector's verdict
+stands).
+
+ARGUMENTS:
+    OUTPUT        Freeze one output (`blackwall outputs` for names); omit to freeze
+                  every connected output. Prints one status line per target."#
+    ),
+    (
+        "play",
+        r#"blackwall play [OUTPUT] — resume frozen wallpaper effects
+
+Clears the manual pause on the targeted outputs; animation continues from where it
+froze, with frame pacing resynced to "now" (no burst-catch-up). Same targeting and
+output lines as `blackwall pause` (`playing DP-3`, ...); occlusion still applies — an
+output hidden behind a fullscreen window stays frozen until uncovered."#
+    ),
+    (
+        "toggle",
+        r#"blackwall toggle [OUTPUT] — flip the paused/playing state per output
+
+Frozen outputs start playing, playing outputs freeze; each targeted output flips
+independently of the others' states. Without OUTPUT it acts on all outputs, so a mixed
+group (`pause DP-3`, then `toggle`) comes back fully animated. Prints one line per
+target: `paused NAME` or `playing NAME`. Same ephemeral semantics as pause/play."#
+    ),
+    (
         "run",
         r#"blackwall run <effect> [options] — standalone live wallpaper (no daemon)
 
@@ -357,6 +394,10 @@ fn main() {
         "effect" => cmd_set(&mut args, "effect"),
         "img" => cmd_set(&mut args, "image"),
         "query" => cmd_query(&mut args),
+        "pause" => cmd_pause_toggle("pause", &mut args),
+        "play" => cmd_pause_toggle("play", &mut args),
+        "toggle" => cmd_pause_toggle("toggle", &mut args),
+
         "stop" => {
             match blackwall_core::daemon::request(&serde_json::json!({"cmd": "stop"})) {
                 Ok(r) if r.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => println!("stopped"),
@@ -565,6 +606,34 @@ fn cmd_query(args: &mut dyn Iterator<Item = String>) {
                     _ => "(none)".into(),
                 };
                 println!("{name}\t{desc}");
+            }
+        }
+        Ok(r) => { eprintln!("{}", r.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown daemon error")); std::process::exit(1); }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+    }
+}
+
+/// `blackwall pause|play|toggle [OUTPUT]` — freeze/resume wallpaper effects via the daemon.
+fn cmd_pause_toggle(cmd_name: &str, args: &mut dyn Iterator<Item = String>) {
+    // Optional single positional arg = output name; anything else is a usage error.
+    let target = args.next();
+    if let Some(extra) = args.next() {
+        eprintln!("unknown option '{extra}'");
+        usage();
+    }
+
+    let mut req = serde_json::json!({ "cmd": cmd_name });
+    if let Some(t) = target {
+        req["target"] = serde_json::json!(t);
+    }
+
+    match blackwall_core::daemon::request(&req) {
+        Ok(r) if r.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
+            // Uniform daemon response: one boolean per targeted output, so mixed
+            // states print accurately (`paused DP-3` / `playing HDMI-A-1`).
+            let paused = r.get("paused").and_then(serde_json::Value::as_object);
+            for (name, state) in paused.into_iter().flatten() {
+                println!("{} {}", if state.as_bool() == Some(true) { "paused" } else { "playing" }, name);
             }
         }
         Ok(r) => { eprintln!("{}", r.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown daemon error")); std::process::exit(1); }
@@ -838,7 +907,7 @@ mod tests {
     /// classic rot where a new command ships without docs (and `<cmd> --help`
     /// silently falls into usage()). Keep in sync with the match in main().
     const DISPATCHED_COMMANDS: &[&str] = &[
-        "list", "outputs", "daemon", "effect", "img", "query", "stop", "run", "tui", "export", "bench",
+        "list", "outputs", "daemon", "effect", "img", "query", "stop", "pause", "play", "toggle", "run", "tui", "export", "bench",
     ];
 
     #[test]
