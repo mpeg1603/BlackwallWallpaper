@@ -20,7 +20,7 @@ fn usage() -> ! {
         "blackwall — live wallpaper utility\n\n\
          USAGE:\n    \
          blackwall list | outputs | daemon [--keep-for a,b,c] [--no-pause] | stop\n    \
-         blackwall effect <id> [--output NAME] [--params v0,...,v7] [--fps N]\n    \
+         blackwall effect <id> [--output NAME] [--params v0,v1,...] [--fps N]\n    \
          blackwall img <path|folder> [--output NAME] [--interval 30m] \
              [--scaling cover|fit|stretch|tile] [--anchor middle|top|bottom|left|right]\n    \
          blackwall query [--json]\n    \
@@ -28,7 +28,7 @@ fn usage() -> ! {
          blackwall run <effect> [--output NAME] [--fps N] [--keep-for a,b,c] [--no-pause]\n    \
          blackwall tui [effect]\n    \
          blackwall export <effect|image> [--width N] [--height N] [--times a,b,c] \
-             [--out DIR] [--pattern FMT] [--params v0,...,v7]\n    \
+             [--out DIR] [--pattern FMT] [--params v0,v1,...]\n    \
          blackwall bench [--width N] [--height N] [--frames N] [effect...]\n\n\
          Run `blackwall help` for the full manual (examples per command,\n\
          parameter grammar, scaling/anchor combinations), or `blackwall <cmd> --help`\n\
@@ -179,8 +179,8 @@ EXAMPLES:
 
 One line per output (`<NAME><TAB><description>`) in human mode; descriptions are
 `effect:<id>`, `image:<path>` or `slideshow:<dir> every Nm`. `--json` emits a single
-JSON object with an "assignments" map (kind, id/path, params, scaling, anchor) and
-the live worker list — handy for scripts.
+JSON object with an "assignments" map (kind, id/path, params, scaling, anchor), the live
+worker list and a per-output "paused" map (manual pause state) — handy for scripts.
 
 EXAMPLES:
     blackwall query
@@ -274,6 +274,8 @@ KEYS:
     Enter             Apply to the selected output: an effect, one image as
                       wallpaper, or a source folder as a slideshow (30m dwell)
     Left/Right or h/l Adjust the highlighted parameter while on the sliders panel
+    s / a / t         Images: cycle scaling mode / anchor edge / slideshow interval of
+                      the selected source row
     -                 Images: add a wallpaper source folder (~ expands; Del
                       removes the selected source from the list only — files on
                       disk are never touched)
@@ -448,6 +450,12 @@ fn cmd_daemon(args: &mut dyn Iterator<Item = String>) {
     #[cfg(target_os = "linux")]
     {
         if let Err(e) = blackwall_core::daemon::run(blackwall_core::daemon::DaemonOptions { no_pause, keep_for }) {
+            // Lock-busy is the expected coexistence outcome (another owner already
+            // serves): core logged the hint; exit with the dedicated code the systemd
+            // unit declares clean — NOT "failed".
+            if blackwall_core::daemon::is_lock_busy(&e) {
+                std::process::exit(blackwall_core::daemon::EXIT_CODE_LOCK_BUSY);
+            }
             eprintln!("daemon failed: {e}");
             std::process::exit(1);
         }

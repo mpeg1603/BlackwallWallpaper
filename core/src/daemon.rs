@@ -137,6 +137,19 @@ fn epoch_idx(len: usize) -> usize {
 /// hint logging keys on).
 const LOCK_BUSY: &str = "another blackwall instance already holds the daemon lock";
 
+/// CLI exit code for a refused start because another instance owns the lock.
+/// Distinct from 1 (real failure) and 0 (serving): `packaging/blackwall.service`
+/// declares it via `SuccessExitStatus=`, so under `Restart=on-failure` a losing
+/// systemd unit exits as a clean stop instead of retrying into "failed" — making
+/// an exec-once start AND the unit both configured genuinely safe.
+pub const EXIT_CODE_LOCK_BUSY: i32 = 3;
+
+/// True when [`EngineError`] is the expected lock-busy refusal rather than a real
+/// daemon startup failure (see [`EXIT_CODE_LOCK_BUSY`]).
+pub fn is_lock_busy(e: &EngineError) -> bool {
+    e.0.starts_with(LOCK_BUSY)
+}
+
 /// Instance-lock path: `$XDG_RUNTIME_DIR/blackwall/daemon.lock`, with the same
 /// temp-dir fallback [`crate::config::socket_path`] uses when the runtime dir is
 /// unset. The flock (not this file's existence) is what matters — stale files are

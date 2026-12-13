@@ -10,6 +10,8 @@ tags themselves. Format loosely follows [Keep a Changelog](https://keepachangelo
 - Single-instance guard: `blackwall daemon` takes an exclusive flock on
   `$XDG_RUNTIME_DIR/blackwall/daemon.lock`; a second start exits with a hint instead of
   fighting over the socket, so `exec-once` + systemd unit can coexist safely (first wins).
+  The refusal exits with dedicated code 3, declared via `SuccessExitStatus=3` in the shipped
+  unit — a losing systemd instance stops cleanly instead of retrying into "failed".
 - Session-env auto-discovery: when unset/unusable, `WAYLAND_DISPLAY` and
   `HYPRLAND_INSTANCE_SIGNATURE` are discovered by scanning `$XDG_RUNTIME_DIR`; explicit env
   vars always win. A bare `systemctl --user` start needs zero `Environment=` lines on Hyprland.

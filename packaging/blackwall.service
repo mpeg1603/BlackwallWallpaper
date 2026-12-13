@@ -11,6 +11,10 @@ Type=simple
 ExecStart=/usr/bin/blackwall daemon
 Restart=on-failure
 RestartSec=3
+# Exit 3 = "another instance already holds the daemon lock" (e.g. an exec-once
+# start won the race). Declaring it clean keeps this unit from retrying into
+# "failed" — both owners may be configured; whichever starts first serves.
+SuccessExitStatus=3
 # NOTE: WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE are auto-discovered from
 # $XDG_RUNTIME_DIR when not set (systemd user sessions lack them). Override here
 # if discovery ever fails, e.g.:

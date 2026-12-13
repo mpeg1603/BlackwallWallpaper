@@ -102,12 +102,14 @@ systemctl --user disable --now blackwall    # revert to exec-once (or neither)
 
 ### Choose ONE owner
 
-The usual setup is `exec-once = blackwall daemon` **or** the unit. Keeping both
-configured doesn't break anything: the daemon takes an exclusive lock on
+The usual setup is `exec-once = blackwall daemon` **or** the unit; picking one is
+cleanest, but keeping both configured works: the daemon takes an exclusive lock on
 `$XDG_RUNTIME_DIR/blackwall/daemon.lock`, so whichever starts first keeps serving and
 the second refuses with an "already running" hint instead of fighting over the socket.
-But that refusal exits non-zero, so under `Restart=on-failure` a losing unit retries a
-few times and then marks itself failed — pick one owner and leave the other commented out.
+That refusal exits with code 3, which the unit declares via `SuccessExitStatus=3` — a
+clean stop, not a failure — so a losing systemd instance never retry-loops into
+"failed". If you want the unit to be authoritative, comment out the exec-once line;
+after re-enabling it later, `systemctl --user restart blackwall` takes over.
 
 ### Environment: nothing to configure
 
