@@ -145,12 +145,28 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             // life cycles upward at per-spark speed with its own phase
             let rate = rise * mix(0.55, 1.35, sh(col_id, fe, 1.7)) * 0.14;
             let cyc = fract(t * rate + sh(col_id, fe, 2.9));
+            // (ez hoisted above the attribute block so the vertical pre-cull below can
+            //  test this spark's altitude band before any sway/position work is done)
+            let ez = mix(0.95, 1.45, sh(col_id, fe, 25.7));   // rise easing: acceleration variety
 
             // skewed distribution: mostly tiny and dim, a few bright ones;
             // fresh sparks near the fire run bigger/hotter than ageing ones aloft
             let bg = mix(0.62, 2.4, pow(sh(col_id, fe, 4.1), 3.0))
                    * (1.0 + 0.9 * (1.0 - smoothstep(0.03, 0.35, cyc)));
             let rad = mix(0.0042, 0.0105, pow(sh(col_id, fe, 5.3), 2.2)) * mix(1.15, 0.6, cyc);
+
+            // Sub-quantization halo cull (conservative bound, see REPORT): the spark's
+            // contribution to this pixel is at most
+            //   col(<=1.2) · [exp(-q^2) + exp(-d/(4rad))·0.05] · env(<=1.1) · bg(<=4.56)
+            //   · fl(<=1) · amax(<=1) · (1+2.6·pulse <= 3.6) · glow·1.35 (<= 3.375 at the
+            //   registry max p1.x=2.5)  ≈  73.5 · amt,
+            // and d >= |p.y - spark_y| always. At |Δy| > 40·rad: core < e^-1600, halo
+            // term < 0.05·e^-10 → total < 1.7e-4 ≈ 0.04/255 — under a sixteenth of the
+            // effect's own ±0.64/255 dither, so removing it is invisible and pop-free
+            // (the cut boundary carries no luminance edge). Everything below — jx hash,
+            // ember_pos/sway_x (2 vnoises), plume_env, flicker sins, both exps, ember_col
+            // and the pop/die smoothsteps — is skipped for this candidate.
+            if (abs(p.y - ember_y(ez, cyc)) > 40.0 * rad) { continue; }
 
             // rare "pop" sparks: flare brightly then burn out early
             let is_pop = step(0.94, sh(col_id, fe, 6.7));
@@ -172,7 +188,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let jx = (sh(col_id, fe, 10.3) - 0.5) * lane_w * 2.4;
             // easing > 1: sparks spend more life low over the fire and coast higher up —
             // dense bright cluster near the source, sparse embers aloft (campfire convection).
-            let ez = mix(0.95, 1.45, sh(col_id, fe, 25.7));   // rise easing: acceleration variety
             let pos = ember_pos(lane_x, jx, ez, cyc, t, turb);
 
             // envelope keeps the base narrow and dense; strays only appear up high
@@ -206,9 +221,28 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let dl = trail * mix(0.04, 0.30, pow(sh(bid, fe, 4.7), 2.6));
             let Lb = max(cyc - dl, 0.0);
 
+            // (ez and rB hoisted above the position work so the vertical pre-cull below
+            //  can bound the whole capsule before any sway/ember_pos evaluation)
+            let ez = mix(0.95, 1.45, sh(bid, fe, 26.3));
+            let rB = mix(0.0026, 0.0052, sh(bid, fe, 5.9));    // thin filament core…
+
+            // Sub-quantization halo cull (conservative bound; same class as the grain
+            // loop's): ember_y is monotone in L on [0,1.3] (ez > 0), so the capsule's
+            // vertical span is exactly [ember_y(ez,Lb), ember_y(ez,cyc)] and every point
+            // of it is at least dySeg away from this pixel. The contribution is bounded by
+            //   col(<=1.2) · [exp(-qB^2) + exp(-dT/(4·rB))·0.07] · taper(<=1) · envb(<=1.08)
+            //   · bs(<=2.1) · flb(<=1) · amaxb(<=1) · glow·1.35 (<= 3.375)  ≈  9.3 · amt,
+            // and at dySeg > 33·rB that is < 1.8e-4 ≈ 0.05/255 — below the dither floor,
+            // invisible, pop-free. Skipped for culled candidates: both ember_pos/sway_x
+            // chains (the audit's dominant filament cost), capsule math, three exps, the
+            // brightness pow and both flicker sins.
+            let yA = ember_y(ez, cyc);
+            let yBc = ember_y(ez, Lb);
+            let dySeg = max(max(min(yA, yBc) - p.y, p.y - max(yA, yBc)), 0.0);
+            if (dySeg > 33.0 * rB) { continue; }
+
             let lane_x = (bid + 0.5) / GB;
             let jx = (sh(bid, fe, 10.9) - 0.5) * bw * 2.0;
-            let ez = mix(0.95, 1.45, sh(bid, fe, 26.3));
             // capsule from head (current position) back along the streamline: both ends
             // sample the same world-space sway at their own altitude, so the trail curves
             // gently like a real ember swept by air currents instead of drawing a ruler line.
@@ -219,7 +253,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let sp = clamp(dot(p - a, ab) / ll, 0.0, 1.0);
             let dT = length(p - (a + ab * sp));
 
-            let rB = mix(0.0026, 0.0052, sh(bid, fe, 5.9));    // thin filament core…
             let qB = dT / mix(rB, rB * 0.45, sp);              // …tapering to a hair-thin tail
             var amt = exp(-qB * qB) + exp(-dT / (rB * 4.0)) * 0.07;
 
