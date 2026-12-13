@@ -145,9 +145,16 @@ fn branchProx(pp: vec2<f32>, ex: f32, reach: f32) -> f32 {
 fn blossom(uv: vec2<f32>, R: f32, seed: f32, hw: f32,
            petalCore: vec3<f32>, petalEdge: vec3<f32>,
            petalDeep: vec3<f32>, stamen: vec3<f32>) -> vec4<f32> {
+    // Radius early-out (bit-exact): the mask below is smoothstep(B, B-0.20, rr) with
+    // silhouette factor B <= 1 for every angle, so at rr >= 1 its parameter clamps to
+    // t <= 0 and m is EXACTLY +0 -> this function returns vec4(0), and the caller's
+    // mix(col, 0, s.a*0.97 = +0) is a no-op on strictly-positive col. Skipping the
+    // atan2/pow transcendental work for non-covering pixels changes nothing.
+    if (length(uv) >= R) { return vec4<f32>(0.0); }
     let a = atan2(uv.y, uv.x) - seed * 6.2831;
-    let lobe = pow(abs(cos(2.5 * a)), 0.55);   // five-fold petals, broad overlap
-    let tip  = pow(abs(cos(2.5 * a)), 36.0);   // petal centres -> notch dip
+    let cA  = abs(cos(2.5 * a));               // shared subexpression (one cos for both powers)
+    let lobe = pow(cA, 0.55);   // five-fold petals, broad overlap
+    let tip  = pow(cA, 36.0);   // petal centres -> notch dip
     let rr = length(uv) / R;
     let B = 0.71 + 0.29 * lobe - 0.11 * tip;   // silhouette radius in R units
     let m = smoothstep(B, B - 0.20, rr);
@@ -166,6 +173,11 @@ fn blossom(uv: vec2<f32>, R: f32, seed: f32, hw: f32,
 fn fallPetal(uv: vec2<f32>, R: f32, seed: f32,
              petalCore: vec3<f32>, petalEdge: vec3<f32>) -> vec4<f32> {
     let e = length(vec2<f32>(uv.x / (0.66 * R), uv.y / R));
+    // Radius early-out (bit-exact): the tip dip only lowers B = 1 - 0.34·exp(...) <= 1,
+    // so at e >= 1 the mask smoothstep(B, B-0.28, e) clamps to t <= 0 -> m exactly +0 →
+    // vec4(0) and the caller's mix with weight s.a*0.9 = +0 is a no-op. Saves the
+    // atan2/exp/shading chain for every non-covering pixel of the sparse drift layer.
+    if (e >= 1.0) { return vec4<f32>(0.0); }
     let a = atan2(uv.x, uv.y);            // 0 along the tip direction
     let B = 1.0 - 0.34 * exp(-a * a * 4.5); // dip the tip -> sakura petal notch
     let m = smoothstep(B, B - 0.28, e);
@@ -280,6 +292,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         for (var oy = -1; oy <= 1; oy++) {
             for (var ox = -1; ox <= 1; ox++) {
                 let cell = base + vec2<f32>(f32(ox), f32(oy));
+                // Cell-level pre-cull (bit-exact): every petal centre fp2 of this cell sits
+                // within 0.62·√2/2 / scB ≈ 0.105 world units of the cell centre (jitter is
+                // fract(hash)-0.5 in each axis), and branchProx is a point-to-polyline
+                // distance — 1-Lipschitz. If the CELL CENTRE is already farther than
+                // 0.18 + 0.105 from every branch segment, all five petals fail the > 0.18
+                // gate below, so one probe replaces up to five per cell. Margin: 0.286 vs
+                // the exact 0.2844 bound (>= 6e-4 ≫ fp noise).
+                if (branchProx((cell - vec2<f32>(3.7, 1.9)) / scB, ex, reach) > 0.286) { continue; }
                 for (var j = 0; j < 5; j++) {
                     let hA = hash12(cell * 1.37 + f32(j) * 7.71);
                     if (hA > blossoms) { continue; }
