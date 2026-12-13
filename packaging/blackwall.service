@@ -1,0 +1,22 @@
+[Unit]
+Description=blackwall live wallpaper daemon
+Documentation=https://github.com/mpeg1603/BlackwallWallpaper
+After=hyprland-session.target
+# Restart rate limiting — modern systemd expects these in [Unit], not [Service].
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/blackwall daemon
+Restart=on-failure
+RestartSec=3
+# NOTE: WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE are auto-discovered from
+# $XDG_RUNTIME_DIR when not set (systemd user sessions lack them). Override here
+# if discovery ever fails, e.g.:
+#   Environment=WAYLAND_DISPLAY=wayland-1
+# The daemon also takes an exclusive flock on $XDG_RUNTIME_DIR/blackwall/daemon.lock,
+# so coexistence with `exec-once = blackwall daemon` is safe: first start wins.
+
+[Install]
+WantedBy=graphical-session.target

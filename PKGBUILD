@@ -26,6 +26,7 @@ check() {
 package() {
   cd "$startdir"
   install -Dm755 target/release/blackwall "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 packaging/blackwall.service "$pkgdir/usr/lib/systemd/user/$pkgname.service"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

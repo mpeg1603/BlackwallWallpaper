@@ -86,6 +86,33 @@ blackwall stop                             # shut the daemon down cleanly
 
 Your last setup is saved automatically and restored when the daemon starts.
 
+## Optional: systemd service
+
+Prefer supervision over `exec-once`? The package ships a user unit (installed to
+`/usr/lib/systemd/user/blackwall.service`, started on the graphical session):
+
+```bash
+systemctl --user enable --now blackwall    # opt in
+systemctl --user disable --now blackwall   # revert to exec-once (or neither)
+```
+
+You can keep BOTH `exec-once = blackwall daemon` and the unit enabled: the daemon
+takes an exclusive lock on `$XDG_RUNTIME_DIR/blackwall/daemon.lock`, so whichever
+starts first keeps serving while the second exits cleanly — no socket fights.
+
+Environment under a user unit (all handled automatically, listed for completeness):
+
+| Variable | Status under `systemctl --user` |
+| --- | --- |
+| `XDG_RUNTIME_DIR` | set by systemd — always available |
+| `DBUS_SESSION_BUS_ADDRESS` | set by systemd — always available |
+| `WAYLAND_DISPLAY` | auto-discovered from `$XDG_RUNTIME_DIR/wayland-*` if unset |
+| `HYPRLAND_INSTANCE_SIGNATURE` | auto-discovered from `$XDG_RUNTIME_DIR/hypr/*` if unset |
+
+To override discovery (rare), add an `Environment=` line to the unit or use
+`systemctl --user edit blackwall` / environment.d. The daemon restarts itself on
+failure (`Restart=on-failure`, capped at 5 starts per 60s).
+
 ## CLI
 
 Full manual: `blackwall help` — every command, flag and combination with examples.
