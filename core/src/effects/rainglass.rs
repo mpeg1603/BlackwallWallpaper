@@ -118,10 +118,9 @@ fn skyline(wp: vec2<f32>, freq: f32, base: f32, varh: f32, seed: f32,
 }
 
 // Bokeh light-field layer — real lens-blur disks with COMPACT SUPPORT falloff.
-fn bokeh_layer(wp: vec2<f32>, scaleF: f32, densFrac: f32, radMin: f32, radMaxIn: f32,
+fn bokeh_layer(wp: vec2<f32>, wetOff: f32, scaleF: f32, densFrac: f32, radMin: f32, radMaxIn: f32,
                warmthP: f32, seedO: f32, bright: f32) -> vec3<f32> {
     let drift = vec2<f32>(u.time * 0.005 * (0.5 + hash11(seedO)), 0.0);
-    let wetOff = (vnoise(vec2<f32>(wp.x * 3.0, 3.7)) - 0.5) * 0.10;
     let g = vec2<f32>(wp.x, wp.y + wetOff) * scaleF + drift;
     let cell0 = floor(g);
     let HALO_K: f32 = 1.45;
@@ -174,20 +173,34 @@ fn backdrop(wp: vec2<f32>, glowAmt: f32, blurAmt: f32, warmthP: f32,
 
     let blurR = mix(0.025, 0.10, blurAmt);
     let softV = mix(0.03, 0.12, blurAmt);
-    let occF = skyline(wp + vec2<f32>(u.time * 0.004, 0.0), 2.8, -0.55, 0.78, 11.0, blurR, softV);
-    col = mix(col, vec3<f32>(0.007, 0.012, 0.024), occF * min(mix(0.35, 1.0, depth), 0.95));
+    // Skyline ceiling guards (bit-exact): skyline_at returns EXACTLY +0 once the sample
+    // y reaches hTop+soft (smoothstep saturates: hermite t=1 -> 1.0-1.0 = +0), and every
+    // tap's hTop < base+varh strictly (hash < 1). Far layer bound: -0.55+0.78+0.12 = 0.35
+    // (softV <= 0.12 since blurAmt is clamped [0,1]); near layer: -0.70+1.30+0.132 = 0.752.
+    // Above those ceilings all five blur taps are +0, the skyline sum is +0 and its mix
+    // factor exactly +0 — skipping cannot alter col by one ulp (col components > 0 here).
+    if (wp.y < 0.40) {
+        let occF = skyline(wp + vec2<f32>(u.time * 0.004, 0.0), 2.8, -0.55, 0.78, 11.0, blurR, softV);
+        col = mix(col, vec3<f32>(0.007, 0.012, 0.024), occF * min(mix(0.35, 1.0, depth), 0.95));
+    }
 
-    let farL = bokeh_layer(wp, 7.5, 0.26, 0.10 * orbSz, 0.24 * orbSz, warmthP * 0.55, 3.1,
+    // Shared between both bokeh layers: each call used to evaluate the identical
+    // vnoise(wp.x*3, 3.7) wetness offset — same bits once vs twice, so hoist (CSE).
+    let wetOff = (vnoise(vec2<f32>(wp.x * 3.0, 3.7)) - 0.5) * 0.10;
+
+    let farL = bokeh_layer(wp, wetOff, 7.5, 0.26, 0.10 * orbSz, 0.24 * orbSz, warmthP * 0.55, 3.1,
                            glowAmt * 0.34);
     col += farL;
 
-    let occN = skyline(wp + vec2<f32>(u.time * 0.008, 0.0), 3.8, -0.70, 1.30, 47.0,
-                       blurR * 1.2, softV * 1.1);
-    var towerTint = vec3<f32>(0.005, 0.008, 0.012);
-    towerTint += vec3<f32>(0.026, 0.019, 0.012) * cityBand;
-    col = mix(col, towerTint, occN * min(mix(0.45, 1.0, depth), 0.78));
+    if (wp.y < 0.80) {
+        let occN = skyline(wp + vec2<f32>(u.time * 0.008, 0.0), 3.8, -0.70, 1.30, 47.0,
+                           blurR * 1.2, softV * 1.1);
+        var towerTint = vec3<f32>(0.005, 0.008, 0.012);
+        towerTint += vec3<f32>(0.026, 0.019, 0.012) * cityBand;
+        col = mix(col, towerTint, occN * min(mix(0.45, 1.0, depth), 0.78));
+    }
 
-    col += bokeh_layer(wp, 3.9, 0.22, 0.16 * orbSz, 0.46 * orbSz, warmthP, 9.7,
+    col += bokeh_layer(wp, wetOff, 3.9, 0.22, 0.16 * orbSz, 0.46 * orbSz, warmthP, 9.7,
                        glowAmt * 1.25);
 
     col += vec3<f32>(0.075, 0.040, 0.016) * cityBand * glowAmt * 0.11;
@@ -348,13 +361,31 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // rectangular hard-edged smudges reviewers flagged. Evaluate it once per cell
     // (at the cell centre) instead: same soaking-cluster structure, no slicing.
     let gp0 = p * density;
+    let cell0 = floor(gp0);   // hoisted out of the 81-iteration scan (same value every pass)
+    let frac0 = gp0 - cell0;  // pixel position inside its own cell, per axis in [0,1)
     for (var ky = -4; ky <= 4; ky++) {
         for (var kx = -4; kx <= 4; kx++) {
-            let m = floor(gp0) + vec2<f32>(f32(kx), f32(ky));
+            let fkx = f32(kx);
+            let fky = f32(ky);
+            // Worst-case footprint pre-cull (bit-exact): the reject box further down bounds
+            // every bead by radC <= 1.62 (hero max), stretchV <= 1.38, tailLen+0.1 <= 0.72,
+            // centerL = (x in [0.05,0.95], cy in (-0.06,1.08]). With dvecL = frac0 - k -
+            // centerL, a cell can only survive that box when fkx is within ~3.13/2.18 and
+            // fky within ~3.54/2.52 of frac0 (box half-extent 2.178 / yReach 2.455 plus the
+            // center spread); the constants below add >= 0.06 margin on every side, so a
+            // skipped cell is one the late box test would definitely have rejected — before
+            // ANY hash is spent on it.
+            if (fkx < frac0.x - 3.20 || fkx > frac0.x + 2.25
+                || fky < frac0.y - 3.60 || fky > frac0.y + 2.60) { continue; }
+            let m = cell0 + vec2<f32>(fkx, fky);
+            // On-gate hash FIRST: the wetness-mixed threshold never exceeds mix(*,0.88,*),
+            // whose largest floating-point rounding stays below 0.89 — so h_on > 0.89 means
+            // the cell is off for ANY wetness value and the wetness vnoise is wasted work.
+            let h_on = hash12(m * 1.71 + vec2<f32>(3.7, 9.1));
+            if (h_on > 0.89) { continue; }
             // Wetness sampled at the CELL CENTRE — constant over the whole drop
             // footprint (see header comment: pixel-sampling caused box slicing).
             let wetC_cell = vnoise(((m + 0.5) / density) * 1.35 + vec2<f32>(4.2, 1.1));
-            let h_on = hash12(m * 1.71 + vec2<f32>(3.7, 9.1));
             if (h_on > mix(0.20, 0.88, smoothstep(0.25, 0.72, wetC_cell))) { continue; }
 
             let h_pos = hash12(m * 2.13 + 5.0);
@@ -506,6 +537,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 let dyc = p.y - yB;
                 if (abs(dyc) > 0.035) { continue; }
                 let xC2 = laneX + sin(yB * 4.6 + ph) * 0.030 + sin(yB * 10.3 + ph * 1.7) * 0.015;
+                // Conservative lateral reach pre-cull (bit-exact): runnel_w is bounded by
+                // wBase·(0.58+1.10) < 0.052·1.68 = 0.0874 for any (li, y) — wBase <= the
+                // 0.052 mix cap, n1·0.68+n2·0.32 < 1, and the pinch term only narrows —
+                // while xB = xC2 + side·wS·mix(1.05,1.85,·) keeps the bead centre within
+                // 0.162 of xC2. With the |dxs| <= 0.035 reject below, pixels farther than
+                // 0.197 from the centerline cannot host a satellite: skip runnel_w (its
+                // 3 vnoises) for them — the late rejects would have discarded the pixel.
+                if (abs(p.x - xC2) > 0.197) { continue; }
                 // Bank width at this bead's own flow coordinate — same helper as the
                 // channel paint, so satellites hug the real (diagonal-drift) banks.
                 let wS = runnel_w(li, yB + vR * t);
@@ -614,6 +653,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var rposB: array<vec4<f32>, 8>; // lane_x / wobAmp / fast flag / —
     for (var i = 0; i < 8; i++) {
         let fi = f32(i);
+        // Dead-slot skip (bit-exact): slots with fi >= runners had liveK = +0, so their
+        // rposA[i].z/.w were exactly +0 — the merge loop's `rj.z <= 1e-5` test already
+        // ignores them, and the draw loop breaks at i == runners before reading anything.
+        // Writing the zeros explicitly and skipping the lane/lifecycle math (including the
+        // slowK runnel-overlap inner loop) changes no downstream value.
+        if (fi >= runners) {
+            rposA[i] = vec4<f32>(0.0);
+            rposB[i] = vec4<f32>(0.0);
+            continue;
+        }
         let liveK = select(0.0, 1.0, fi < runners);
         let lane_x = mix(-u.aspect * 0.85, u.aspect * 0.85, hash11(fi * 13.7 + 4.2));
         let fast = step(0.74, hash11(fi * 7.9 + 2.2));
