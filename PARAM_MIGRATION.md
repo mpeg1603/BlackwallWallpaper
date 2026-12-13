@@ -1,5 +1,13 @@
 # BlackwallWallpaper v0.6.0 — Param Migration Guide
 
+> **HISTORICAL DOCUMENT.** This file records the parameter-layout migration that shipped
+> with v0.6.0/v0.6.1 (2026-12-11) and is kept for reference only — it does NOT describe
+> current param layouts. Today, each effect's authoritative layout is its registry
+> default: inspect ranges/meanings with `blackwall help` or live in the TUI's params
+> panel. Since v0.6.1 stale saved params migrate automatically via the
+> `# blackwall-layout=N` stamp in state.toml — nothing here needs manual action on modern
+> versions, and effects/layout changes after v0.6.0 are not covered below.
+
 ## Overview
 This release contains **18 effect remakes/fixes** and TUI enhancements. Several effects had parameter layout changes due to complete replacement or major restructuring of visual concepts. This guide documents old→new slot mappings for saved assignments.
 
