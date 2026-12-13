@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Which windows count as "covering" (blocking) the wallpaper.
+/// Which windows count as "covering" (blocking) the wallpaper. Built from, in
+/// precedence order: daemon CLI flags (`--keep-for`), then config.toml's
+/// `[occlusion] keep_for`, then the built-in terminal default below.
 #[derive(Clone, Debug)]
 pub struct OcclusionPolicy {
     /// Window classes that keep rendering even in fullscreen (known-transparent
@@ -533,6 +535,23 @@ mod tests {
 
         assert!(!covered.contains_key("DP-3"), "mpv is the new allowlist");
         assert_eq!(covered.get("HDMI-A-1"), Some(&true), "kitty no longer allowlisted");
+    }
+
+    /// An EXPLICITLY EMPTY keep_for list means "no allowlist": not even the
+    /// default terminal classes are exempt — ANY covering window pauses.
+    /// (The CLI/config layer preserves this as `Some(vec![])` ≡ empty policy.)
+    #[test]
+    fn explicit_empty_allowlist_pauses_on_any_covering_window() {
+        let p = OcclusionPolicy { keep_for: vec![] };
+        for class in ["kitty", "Alacritty", "ghostty"] {
+            let js = json_of(&[fixture(true, false, false, 1, class, "DP-3")]);
+            assert_eq!(covered_monitors(&js, NO_MONITORS, &p).get("DP-3"), Some(&true), "'{class}' must pause with an empty allowlist");
+        }
+
+        // Geometric path too: a screen-sized window of an exempt class covers.
+        let monitors = format!("[{}]", mon_fixture(1, "DP-3", 0, 0, 2560, 1080));
+        let js = json_of(&[geo_fixture("kitty", "\"DP-3\"", true, false, false, 0, (0, 0), (2560, 1080))]);
+        assert_eq!(covered_monitors(&js, monitors.as_bytes(), &p).get("DP-3"), Some(&true));
     }
 
     /// Detector-level fail-open: a NoopDetector (and any unqueried output of a

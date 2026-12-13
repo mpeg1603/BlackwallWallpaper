@@ -1,6 +1,7 @@
 //! blackwall — live wallpaper utility (Wayland layer-shell, wgpu effects).
 //!   blackwall list                      — list available effects
-//!   blackwall daemon [--no-pause]       — run the wallpaper daemon (exec-once)
+//!   blackwall daemon [--keep-for a,b,c] [--no-pause]
+//!                                     — run the wallpaper daemon (exec-once)
 //!   blackwall effect <id> [opts]        — set effect on one/all outputs via daemon
 //!   blackwall img <path> [opts]         — set image wallpaper via daemon
 //!   blackwall query [--json]            — show outputs + current assignments
@@ -18,7 +19,7 @@ fn usage() -> ! {
     eprintln!(
         "blackwall — live wallpaper utility\n\n\
          USAGE:\n    \
-         blackwall list | outputs | daemon [--no-pause] | stop\n    \
+         blackwall list | outputs | daemon [--keep-for a,b,c] [--no-pause] | stop\n    \
          blackwall effect <id> [--output NAME] [--params v0,...,v7] [--fps N]\n    \
          blackwall img <path|folder> [--output NAME] [--interval 30m] \
              [--scaling cover|fit|stretch|tile] [--anchor middle|top|bottom|left|right]\n    \
@@ -66,17 +67,36 @@ EXAMPLES:
     ),
     (
         "daemon",
-        r#"blackwall daemon [--no-pause] — run the wallpaper daemon
+        r#"blackwall daemon [--keep-for a,b,c] [--no-pause] — run the wallpaper daemon
 
 Owns the actual wallpaper layers: one render worker per connected output plus a
 control socket. `effect`, `img`, `query` and `stop` talk to it; assignments persist in
 ~/.config/blackwall/state.toml and are restored on every start, so your desktop comes
 back after reboot or a compositor reload.
 
+OCCLUSION PAUSING (per monitor): a worker idles only when an opaque fullscreen — or
+geometrically full-covering borderless-maximized — window hides its output; other
+outputs keep rendering. Detection uses hyprctl and fails open. Flags AND the optional
+`[occlusion]` section of ~/.config/blackwall/config.toml configure it; precedence is
+
+    CLI flag  >  config file [occlusion] keys  >  built-in defaults
+
 FLAGS:
-    --no-pause   Never idle workers when an output is fully covered by a
-                 fullscreen client (default: pause-while-covered to save GPU;
-                 detection uses hyprctl clients and fails open).
+    --keep-for a,b,c   Window classes that do NOT count as occlusion — their fullscreen
+                       windows never pause workers (default: the terminal allowlist —
+                       kitty, Alacritty, foot, konsole, gnome-terminal-server, wezterm,
+                       ghostty). An explicit list REPLACES that default wholesale (same
+                       semantics as `run --keep-for`); an empty value (`--keep-for ""`)
+                       means no allowlist: ANY covering window pauses. Overrides the
+                       config file's keep_for when present.
+    --no-pause         Never idle workers at all (equivalent to `[occlusion]
+                        enabled = false`).
+
+CONFIG FILE (~/.config/blackwall/config.toml):
+    [occlusion]
+    enabled = true          # false = same as --no-pause (default: true)
+    keep_for = ["kitty"]    # replaces the built-in terminal list; [] = pause on
+                            # ANY covering window. CLI --keep-for overrides this.
 
 EXAMPLES:
     # Hyprland config — the usual way:
@@ -84,6 +104,7 @@ EXAMPLES:
 
     # From a shell:
     blackwall daemon &               # background it
+    blackwall daemon --keep-for mpv,firefox   # only these classes keep rendering
     blackwall stop                   # graceful shutdown via the control socket"#
     ),
     (
@@ -357,23 +378,38 @@ fn main() {
 /// `blackwall daemon` — wallpaper daemon: one worker per output + control socket.
 fn cmd_daemon(args: &mut dyn Iterator<Item = String>) {
     let mut no_pause = false;
+    // None = flag absent → config.toml `[occlusion] keep_for`, else built-in default.
+    // Some(list) (even empty) replaces lower layers wholesale; empty = no allowlist.
+    let mut keep_for: Option<Vec<String>> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-pause" => no_pause = true,
+            "--keep-for" => {
+                if let Some(spec) = args.next() {
+                    // Trim and drop empty entries so `--keep-for ""` yields a truly
+                    // empty list ("pause on ANY covering window"), matching the
+                    // config's `keep_for = []` semantics.
+                    keep_for = Some(
+                        spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect(),
+                    );
+                } else {
+                    usage();
+                }
+            }
             other => { eprintln!("unknown option '{other}'"); usage(); }
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = blackwall_core::daemon::run(blackwall_core::daemon::DaemonOptions { no_pause }) {
+        if let Err(e) = blackwall_core::daemon::run(blackwall_core::daemon::DaemonOptions { no_pause, keep_for }) {
             eprintln!("daemon failed: {e}");
             std::process::exit(1);
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = no_pause;
+        let _ = (no_pause, keep_for);
         eprintln!("daemon requires Linux/Wayland");
         std::process::exit(1);
     }

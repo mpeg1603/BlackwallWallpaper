@@ -123,11 +123,66 @@ fn epoch_idx(len: usize) -> usize {
     (s as usize) % len.max(1)
 }
 
-/// Daemon options (CLI flags).
+/// Daemon options (CLI flags). Config-file values are layered underneath by
+/// [`resolve_occlusion`] when a flag is absent.
 #[derive(Default)]
 pub struct DaemonOptions {
-    /// Disable occlusion pausing for every worker.
+    /// Disable occlusion pausing for every worker (`--no-pause`).
     pub no_pause: bool,
+    /// Window classes that keep rendering while covering an output
+    /// (`--keep-for a,b,c`). `None` = flag absent: take the list from config.toml's
+    /// `[occlusion] keep_for`, else the built-in terminal default. `Some(list)`
+    /// replaces whatever lower layers say — including an EMPTY list, which means
+    /// "no allowlist": any covering window pauses.
+    pub keep_for: Option<Vec<String>>,
+}
+
+/// Occlusion settings after merging CLI flags over `[occlusion]` config values.
+#[derive(Clone)]
+pub struct ResolvedOcclusion {
+    /// false => workers use a NoopDetector and always render (flag or config off).
+    pub pause_enabled: bool,
+    /// The allowlist policy every worker should detect with (only consulted when
+    /// `pause_enabled`).
+    pub policy: crate::occlusion::OcclusionPolicy,
+}
+
+impl ResolvedOcclusion {
+    /// One-line description for the startup log / smoke tests.
+    pub fn describe(&self) -> String {
+        if !self.pause_enabled {
+            return "occlusion: disabled — workers never pause".into();
+        }
+        let keep = if self.policy.keep_for.is_empty() {
+            "no allowlist — ANY covering window pauses".to_string()
+        } else {
+            format!("keep-for [{}]", self.policy.keep_for.join(", "))
+        };
+        format!("occlusion: enabled, per-monitor; {keep}")
+    }
+}
+
+/// Merge CLI flags and parsed config into the effective occlusion settings.
+/// PURE (no I/O) so precedence is unit-testable; `run` calls this once before
+/// spawning any worker.
+///
+/// Precedence — CLI flag > `[occlusion]` in config.toml > built-in default:
+/// - Pausing is off when EITHER `--no-pause` was passed OR the config sets
+///   `enabled = false`; otherwise on (default). A missing/absent flag never
+///   re-enables what the config disabled — only a hypothetical future
+///   `--pause`-style flag could, and none exists.
+/// - The allowlist: an explicit CLI list wins; failing that an explicit config
+///   `keep_for` wins (replacing wholesale); failing that the built-in terminal
+///   default from [`crate::occlusion::OcclusionPolicy::default`]. An explicit
+///   EMPTY list at either layer is a value, not absence: it means "no allowlist"
+///   and shadows lower layers.
+pub fn resolve_occlusion(no_pause_flag: bool, cli_keep_for: Option<Vec<String>>, oc: &crate::config::OcclusionConfig) -> ResolvedOcclusion {
+    let mut policy = crate::occlusion::OcclusionPolicy::default();
+    // CLI list first; else config list (if the key was present); else keep default.
+    if let Some(list) = cli_keep_for.or_else(|| oc.keep_for.clone()) {
+        policy.keep_for = list;
+    }
+    ResolvedOcclusion { pause_enabled: !no_pause_flag && oc.enabled, policy }
 }
 
 /// Start the daemon in the foreground: enumerate outputs, spawn one worker
@@ -136,6 +191,11 @@ pub struct DaemonOptions {
 pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
     let cfg = Config::load();
     Config::ensure_written().map_err(|e| EngineError(format!("config write failed: {e}")))?;
+
+    // Occlusion settings, resolved once up front (CLI > config.toml > built-in
+    // default — see resolve_occlusion) and cloned into every worker thread.
+    let occlusion = resolve_occlusion(opts.no_pause, opts.keep_for.clone(), &cfg.occlusion);
+    crate::logln!("[blackwall] {}", occlusion.describe());
 
     let ctx = Arc::new(GpuContext::new()?);
     let outputs = crate::sinks::wayland::list_outputs()?;
@@ -230,11 +290,14 @@ pub fn run(opts: DaemonOptions) -> Result<(), EngineError> {
 
         let ctx2 = Arc::clone(&ctx);
         let name2 = name.clone();
+        let occlusion2 = occlusion.clone();
         std::thread::spawn(move || {
-            let detector: Box<dyn crate::occlusion::OcclusionDetector> = if opts.no_pause {
+            // Detector choice per the pre-resolved settings (see resolve_occlusion):
+            // pausing off → NoopDetector; on → best available detector with this policy.
+            let detector: Box<dyn crate::occlusion::OcclusionDetector> = if !occlusion2.pause_enabled {
                 Box::new(crate::occlusion::NoopDetector)
             } else {
-                crate::occlusion::detect(Default::default())
+                crate::occlusion::detect(occlusion2.policy.clone())
             };
 
             let mut uniforms = crate::engine::Uniforms::default();
@@ -528,3 +591,73 @@ pub fn request(req: &Value) -> Result<Value, String> {
     reader.read_line(&mut resp).map_err(|e| e.to_string())?;
     serde_json::from_str(resp.trim()).map_err(|e| format!("bad daemon response: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OcclusionConfig;
+
+    fn oc() -> OcclusionConfig {
+        OcclusionConfig::default() // enabled = true, keep_for absent (built-in list)
+    }
+
+    /// Defaults everywhere: pausing on with the built-in terminal allowlist.
+    #[test]
+    fn no_flags_no_config_uses_built_in_default_policy() {
+        let r = resolve_occlusion(false, None, &oc());
+        assert!(r.pause_enabled);
+        assert_eq!(r.policy.keep_for, crate::occlusion::OcclusionPolicy::default().keep_for);
+
+        // Disabled config: pausing off, but the policy is still resolved (harmless).
+        let off = OcclusionConfig { enabled: false, keep_for: None };
+        assert!(!resolve_occlusion(false, None, &off).pause_enabled);
+
+        // --no-pause flag beats an enabled config.
+        assert!(!resolve_occlusion(true, None, &oc()).pause_enabled);
+    }
+
+    /// Config `[occlusion] keep_for` replaces the built-in list when present…
+    #[test]
+    fn config_keep_for_overrides_built_in_default() {
+        let cfg = OcclusionConfig { enabled: true, keep_for: Some(vec!["mpv".into()]) };
+        let r = resolve_occlusion(false, None, &cfg);
+        assert!(r.pause_enabled);
+        assert_eq!(r.policy.keep_for, vec!["mpv".to_string()]);
+
+        // An explicit EMPTY config list stays empty: no allowlist at all.
+        let cfg = OcclusionConfig { enabled: true, keep_for: Some(Vec::new()) };
+        assert!(resolve_occlusion(false, None, &cfg).policy.keep_for.is_empty());
+    }
+
+    /// CLI flags win over the config file — both values, including an explicit
+    /// empty `--keep-for` (no allowlist) shadowing a non-empty config list.
+    #[test]
+    fn cli_flags_override_config_file() {
+        let cfg = OcclusionConfig { enabled: true, keep_for: Some(vec!["mpv".into(), "firefox".into()]) };
+
+        // Non-empty CLI list replaces the config list wholesale.
+        let r = resolve_occlusion(false, Some(vec!["kitty".into(), "foot".into()]), &cfg);
+        assert_eq!(r.policy.keep_for, vec!["kitty".to_string(), "foot".to_string()]);
+
+        // Explicit empty CLI list: still no allowlist (NOT the config's list).
+        let r = resolve_occlusion(false, Some(Vec::new()), &cfg);
+        assert!(r.policy.keep_for.is_empty(), "--keep-for '' must mean 'no allowlist', not fall back to config");
+
+        // --no-pause disables regardless of enabled=true in config.
+        assert!(!resolve_occlusion(true, None, &OcclusionConfig { enabled: true, keep_for: None }).pause_enabled);
+    }
+
+    /// describe() distinguishes the three user-visible states for logs/smoke tests.
+    #[test]
+    fn resolved_description_covers_all_states() {
+        let d = resolve_occlusion(true, None, &oc());
+        assert!(d.describe().starts_with("occlusion: disabled"));
+
+        let d = resolve_occlusion(false, Some(Vec::new()), &oc());
+        assert!(d.describe().contains("no allowlist"), "{}", d.describe());
+
+        let d = resolve_occlusion(false, None, &oc());
+        assert!(d.describe().contains("keep-for [kitty"), "{}", d.describe());
+    }
+}
+
